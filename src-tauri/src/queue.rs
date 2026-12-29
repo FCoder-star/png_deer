@@ -245,6 +245,7 @@ mod tests {
             output_path: None,
             output_bytes: None,
             output_bit_depth: None,
+            strategy: None,
             outcome: None,
             elapsed_ms: None,
         }

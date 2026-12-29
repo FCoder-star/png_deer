@@ -99,19 +99,6 @@ export default function FormatSettings({
               )}
             </>
           )}
-          <label
-            className="check-row png-depth-option"
-            title="转为 8 位可能损失颜色精度。"
-          >
-            <input
-              type="checkbox"
-              checked={settings.allow16Bit}
-              onChange={(e) =>
-                onChange({ ...settings, allow16Bit: e.target.checked })
-              }
-            />
-            允许 16 位转为 8 位<span className="depth-note">可能损失精度</span>
-          </label>
         </>
       ) : format === "jpeg" ? (
         <>

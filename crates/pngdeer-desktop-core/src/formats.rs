@@ -606,15 +606,29 @@ pub fn compress(
     {
         return Err("编码设置无效".into());
     }
+    let info = inspect(data)?;
+    if info.format != format {
+        return Err("输入格式与任务格式不一致".into());
+    }
+    let pixels = decode(data, &info)?;
+    encode_decoded(data, format, jpeg_quality, webp_mode, webp_quality, &pixels)
+}
+pub(super) fn encode_decoded(
+    data: &[u8],
+    format: &str,
+    jpeg_quality: u8,
+    webp_mode: &str,
+    webp_quality: u8,
+    pixels: &[[u8; 4]],
+) -> Result<Vec<u8>, String> {
     let (i, m) = parse(data)?;
     if i.format != format {
         return Err("输入格式与任务格式不一致".into());
     }
-    let pixels = decode(data, &i)?;
     let lossless = webp_mode == "lossless"
         || (webp_mode == "preserve" && i.webp_encoding.as_deref() == Some("lossless"));
     let out = if format == "jpeg" {
-        jpeg_encode(&pixels, &i, &m, jpeg_quality)?
+        jpeg_encode(pixels, &i, &m, jpeg_quality)?
     } else {
         let bytes: Vec<u8> = pixels.iter().flatten().copied().collect();
         let mut config = webp::WebPConfig::new().map_err(|_| "WebP 配置初始化失败")?;

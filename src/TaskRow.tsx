@@ -78,6 +78,16 @@ export default memo(function TaskRow({
           "—"
         )}
       </span>
+      <span className="strategy-cell" title={task.strategy ?? undefined}>
+        {task.strategy ??
+          {
+            waiting: "待分析",
+            processing: "分析处理中",
+            failed: "—",
+            skipped: "已跳过",
+            completed: "—",
+          }[task.status]}
+      </span>
       <span
         className={`task-status ${task.status} ${task.outcome === "miss" ? "warning" : ""}`}
         title={task.error || ""}

@@ -1,6 +1,17 @@
 //! Native multi-format desktop adapter. Source replacement requires explicit per-run consent.
 use serde::{Deserialize, Serialize};
 pub mod formats;
+mod strategy;
+#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[default]
+    Smart,
+    Custom,
+    Lossless,
+    Small,
+}
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -42,6 +53,7 @@ impl Default for WebpSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub mode: Mode,
     pub backup: bool,
     pub speed: String,
     pub size_kb: Option<u32>,
@@ -59,6 +71,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: Mode::Smart,
             backup: false,
             speed: "smart".into(),
             size_kb: None,
@@ -101,6 +114,8 @@ pub struct Task {
     #[serde(default)]
     pub output_bit_depth: Option<u8>,
     pub output_bytes: Option<u64>,
+    #[serde(default)]
+    pub strategy: Option<String>,
     pub outcome: Option<String>,
     pub elapsed_ms: Option<u64>,
 }
@@ -316,6 +331,7 @@ fn task_for(path: &Path, root: Option<&Path>, s: &Settings) -> Task {
         output_path: None,
         output_bytes: None,
         output_bit_depth: None,
+        strategy: None,
         outcome: None,
         elapsed_ms: None,
     };
@@ -337,7 +353,7 @@ fn task_for(path: &Path, root: Option<&Path>, s: &Settings) -> Task {
                 task.error = Some("不支持 APNG 动画，已跳过以保护动画帧".into());
             } else if h.bit_depth == 16 && !s.allow_16_bit {
                 task.status = "skipped".into();
-                task.error = Some("16 位 PNG 已跳过；启用允许降为 8 位后重新导入".into());
+                task.error = Some("16 位 PNG 已跳过；启用「允许导入 16 位 PNG」后重新导入".into());
             }
         }
         Err(e) => {
@@ -862,16 +878,57 @@ pub fn process_indexed(
         return Err("读取期间源文件已变化，请重新导入".into());
     }
     let limit = s.size_kb.map(|v| v as usize * 1024).unwrap_or(usize::MAX);
-    if header.format != "png" && s.size_kb.is_some() && data.len() <= limit {
-        // Even files already below the cap must pass entropy decoding.
-        formats::decode(&data, &header)?;
-    }
-    let mut best = None;
-    let mut outcome = String::from("original");
+    let mut effective = s.clone();
+    let s = &mut effective;
     let png = header.format == "png";
+    let raster = if png {
+        None
+    } else {
+        Some(formats::decode(&data, &header)?)
+    };
+    let mut label = if let Some(pixels) = &raster {
+        strategy::raster(
+            s,
+            header.format,
+            header.width as usize,
+            pixels,
+            header.webp_encoding.as_deref() == Some("lossless"),
+        )
+    } else {
+        if s.mode != Mode::Custom {
+            s.target = None;
+            s.fine_search = false;
+            s.speed = "smart".into();
+        }
+        match s.mode {
+            Mode::Lossless => {
+                s.speed = "lossless".into();
+                "PNG 无损"
+            }
+            Mode::Small => {
+                s.target = Some(72.);
+                "体积优先"
+            }
+            Mode::Smart => "智能",
+            Mode::Custom => match s.speed.as_str() {
+                "fast" => "极速",
+                "lossless" => "PNG 无损",
+                "fine" => "精细",
+                _ => "自定义",
+            },
+        }
+        .to_string()
+    };
+    let mut best = None;
+    let mut outcome = "original".to_string();
+    let mut applied = None;
+    let mut attempted = None;
     let lossless = png && s.speed == "lossless";
-    if !(png && header.width.min(header.height) < 8) && (s.size_kb.is_none() || data.len() > limit)
-    {
+    if s.size_kb.is_some() && data.len() <= limit {
+        label = "已达上限要求".into()
+    } else if png && header.width.min(header.height) < 8 {
+        label = "小图保留".into()
+    } else if !(s.mode == Mode::Lossless && header.format == "jpeg") {
         // Reuse the same original pixels for every size attempt. Never
         // recompress an earlier lossy candidate.
         let bitmap = if png && !lossless {
@@ -891,6 +948,12 @@ pub fn process_indexed(
                         colors.len() <= 256
                     })
                 }));
+        if lossless && !matches!(s.mode, Mode::Lossless) && s.speed != "lossless" {
+            label = "少色无损".into()
+        } else if let Some(image) = bitmap.as_ref().filter(|_| s.mode == Mode::Smart) {
+            label = strategy::png(s, image).into();
+        }
+        let lossless = lossless || (png && s.speed == "lossless");
         let mut png_target = s.target;
         for step in [0u8, 10, 20, 30] {
             // Stop at the quality floor instead of repeating identical encodes.
@@ -904,6 +967,7 @@ pub fn process_indexed(
                     break;
                 }
             }
+            let mut attempt = label.clone();
             let (candidate, kind) = if lossless {
                 use pngdeer::codec;
                 (
@@ -931,16 +995,27 @@ pub fn process_indexed(
                 let r = pngdeer::compress_decoded(&data, image, &settings)
                     .map_err(|e| format!("压缩失败：{e}"))?;
                 png_target.get_or_insert(r.report.target);
+                if matches!(r.outcome, "lossless" | "exact") {
+                    attempt = "PNG 无损".into()
+                } else {
+                    attempt = format!("{} {:.0}", label, r.report.target)
+                }
                 (r.png, r.outcome)
             } else {
                 let quality = |q: u8| q.saturating_sub(step).max(q.min(50));
+                if header.format == "jpeg" {
+                    attempt = format!("JPEG Q{}", quality(s.jpeg.quality))
+                } else if label == "WebP" {
+                    attempt = format!("WebP Q{}", quality(s.webp.quality))
+                }
                 (
-                    formats::compress(
+                    formats::encode_decoded(
                         &data,
                         header.format,
                         quality(s.jpeg.quality),
                         &s.webp.mode,
                         quality(s.webp.quality),
+                        raster.as_deref().ok_or("缺少解码像素")?,
                     )?,
                     "compressed",
                 )
@@ -948,7 +1023,9 @@ pub fn process_indexed(
             if candidate.len() < best.as_ref().map_or(data.len(), Vec::len) {
                 best = Some(candidate);
                 outcome = kind.into();
+                applied = Some(attempt.clone());
             }
+            attempted = Some(attempt);
             if best.as_ref().map_or(data.len(), Vec::len) <= limit
                 || lossless
                 || (header.format == "webp"
@@ -960,6 +1037,7 @@ pub fn process_indexed(
             }
         }
     }
+    drop(raster);
     let output_bytes = best.as_deref().unwrap_or(&data);
     if output_bytes.len() > limit {
         return Err("未达到目标大小，请调高体积上限或调整质量".into());
@@ -990,6 +1068,7 @@ pub fn process_indexed(
     done.output_path = Some(output.to_string_lossy().into_owned());
     done.output_bytes = Some(output_bytes.len() as u64);
     done.output_bit_depth = Some(output_header.bit_depth);
+    done.strategy = Some(applied.or(attempted).unwrap_or(label));
     done.outcome = Some(outcome);
     done.elapsed_ms = Some(start.elapsed().as_millis() as u64);
     Ok(done)

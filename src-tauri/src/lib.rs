@@ -44,8 +44,21 @@ fn load_settings(path: &std::path::Path) -> Settings {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<StoredSettings>(&bytes).ok())
-        .filter(|v| matches!(v.schema_version, 1 | 2) && validate_settings(&v.settings).is_ok())
-        .map(|v| v.settings)
+        .filter(|v| matches!(v.schema_version, 1..=3) && validate_settings(&v.settings).is_ok())
+        .map(|mut v| {
+            if v.schema_version < 3 {
+                let s = &mut v.settings;
+                if s.target.is_some()
+                    || s.speed != "smart"
+                    || s.fine_search
+                    || s.jpeg != Default::default()
+                    || s.webp != Default::default()
+                {
+                    s.mode = pngdeer_desktop_core::Mode::Custom;
+                }
+            }
+            v.settings
+        })
         .unwrap_or_default()
 }
 
@@ -54,7 +67,7 @@ fn persist_settings(path: &std::path::Path, settings: &Settings) -> Result<(), S
     let parent = path.parent().ok_or("设置目录无效")?;
     fs::create_dir_all(parent).map_err(|e| format!("无法保存设置：{e}"))?;
     let data = serde_json::to_vec_pretty(&StoredSettings {
-        schema_version: 2,
+        schema_version: 3,
         settings: settings.clone(),
     })
     .map_err(|e| e.to_string())?;
@@ -248,6 +261,7 @@ fn requeue(
     t.error = None;
     t.output_path = None;
     t.output_bytes = None;
+    t.strategy = None;
     t.outcome = None;
     t.elapsed_ms = None;
     t.output_bit_depth = None;
@@ -454,6 +468,22 @@ mod tests {
         assert_eq!(load_settings(&path), Settings::default());
     }
     #[test]
+    fn migrate_only_nondefault_encoding_preferences_to_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"schemaVersion":2,"settings":{"jpeg":{"quality":93}}}"#,
+        )
+        .unwrap();
+        let mut settings = load_settings(&path);
+        assert_eq!(settings.mode, pngdeer_desktop_core::Mode::Custom);
+        assert_eq!(settings.jpeg.quality, 93);
+        settings.mode = pngdeer_desktop_core::Mode::Smart;
+        persist_settings(&path, &settings).unwrap();
+        assert_eq!(load_settings(&path), settings);
+    }
+    #[test]
     fn legacy_settings_migrate_without_losing_output_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -469,6 +499,6 @@ mod tests {
         assert_eq!(loaded.webp.mode, "preserve");
         persist_settings(&path, &loaded).unwrap();
         let stored: StoredSettings = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(stored.schema_version, 2);
+        assert_eq!(stored.schema_version, 3);
     }
 }

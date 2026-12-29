@@ -520,6 +520,12 @@ fn mixed_formats_preserve_sources_extensions_and_safe_outputs() {
         let done = process(&task, &settings).unwrap();
         assert_eq!(fs::read(&task.path).unwrap(), original);
         assert!(done.output_bytes.unwrap() <= task.bytes);
+        match task.format.as_deref().unwrap() {
+            "png" => assert_eq!(done.strategy.as_deref(), Some("透明无损")),
+            "jpeg" => assert!(done.strategy.as_deref().unwrap().starts_with("JPEG Q")),
+            "webp" => assert_eq!(done.strategy.as_deref(), Some("WebP 无损")),
+            _ => unreachable!(),
+        }
         let expected = match task.format.as_deref().unwrap() {
             "jpeg" => "jpeg",
             "webp" => "webp",
@@ -561,6 +567,7 @@ fn larger_jpeg_candidate_falls_back_to_original_bytes() {
     let path = dir.path().join("low-quality.jpg");
     fs::write(&path, &small).unwrap();
     let settings = Settings {
+        mode: Mode::Custom,
         jpeg: JpegSettings { quality: 100 },
         ..Default::default()
     };
@@ -791,6 +798,7 @@ fn lossless_preserves_pixels_and_size_failure_writes_nothing() {
     let input = png_bytes(256, 256, png::BitDepth::Eight);
     fs::write(&path, &input).unwrap();
     let mut s = Settings {
+        mode: Mode::Custom,
         speed: "lossless".into(),
         size_kb: Some(1),
         ..Default::default()
@@ -841,4 +849,88 @@ fn smart_mode_preserves_flat_graphics() {
     ));
     let output = fs::read(out.output_path.unwrap()).unwrap();
     assert_eq!(pngdeer::codec::decode(&output).unwrap().pixels, pixels);
+}
+
+#[test]
+fn modes_apply_per_job_without_changing_custom_quality() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.jpg");
+    let original = jpeg_fixture();
+    fs::write(&path, &original).unwrap();
+    let mut s = Settings::default();
+    s.jpeg.quality = 93;
+    let t = scan(&[path.to_string_lossy().into()], &s)
+        .unwrap()
+        .remove(0);
+    for (mode, label) in [
+        (Mode::Small, "JPEG Q74"),
+        (Mode::Lossless, "保留原图"),
+        (Mode::Custom, "JPEG Q93"),
+    ] {
+        s.mode = mode;
+        let done = process(&t, &s).unwrap();
+        assert_eq!(done.strategy.as_deref(), Some(label));
+        if mode == Mode::Lossless {
+            assert_eq!(fs::read(done.output_path.unwrap()).unwrap(), original)
+        }
+        assert_eq!(s.jpeg.quality, 93);
+    }
+}
+#[test]
+fn png_classification_uses_edges_gradients_and_alpha() {
+    let mut s = Settings::default();
+    let mut img = pngdeer::codec::Bitmap {
+        width: 64,
+        height: 64,
+        pixels: (0..4096)
+            .map(|i| pngdeer::RGBA::new((i % 64) as u8, (i / 64) as u8, 0, 255))
+            .collect(),
+    };
+    assert_eq!(strategy::png(&mut s, &img), "渐变无损");
+    for (i, p) in img.pixels.iter_mut().enumerate() {
+        p.r = if i % 8 == 0 { 255 } else { 0 };
+        p.g = 0;
+    }
+    assert_eq!(strategy::png(&mut Settings::default(), &img), "边缘保护");
+    img.pixels[0].a = 120;
+    assert_eq!(strategy::png(&mut Settings::default(), &img), "透明无损");
+}
+#[test]
+fn automatic_quality_depends_on_detail_and_webp_encoding() {
+    let mut s = Settings::default();
+    let flat = vec![[80; 4]; 64];
+    let edges = (0..64)
+        .map(|i| [if i % 2 == 0 { 255 } else { 0 }, 0, 0, 255])
+        .collect::<Vec<_>>();
+    strategy::raster(&mut s, "jpeg", 8, &flat, false);
+    let q = s.jpeg.quality;
+    strategy::raster(&mut s, "jpeg", 8, &edges, false);
+    assert!(s.jpeg.quality > q);
+    assert_eq!(strategy::raster(&mut s, "webp", 8, &edges, false), "WebP");
+    assert_eq!(
+        strategy::raster(&mut s, "webp", 8, &edges, true),
+        "WebP 无损"
+    );
+}
+
+#[test]
+fn size_first_png_runs_perceptual_search_without_mutating_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), "small.png");
+    let original = fs::read(&path).unwrap();
+    let s = Settings {
+        mode: Mode::Small,
+        speed: "lossless".into(),
+        ..Default::default()
+    };
+    let task = scan(&[path.to_string_lossy().into()], &s)
+        .unwrap()
+        .remove(0);
+    let done = process(&task, &s).unwrap();
+    assert!(matches!(
+        done.strategy.as_deref(),
+        Some("体积优先 72" | "PNG 无损")
+    ));
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(done.output_bytes.unwrap() <= task.bytes);
 }

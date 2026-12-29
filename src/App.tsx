@@ -603,6 +603,7 @@ export default function App() {
                   <span>图片</span>
                   <span>原始大小</span>
                   <span>压缩后</span>
+                  <span>使用策略</span>
                   <span>状态</span>
                   <span />
                 </div>
@@ -637,9 +638,70 @@ export default function App() {
           <div className="settings-title">
             <div>
               <Icon name="settings" />
-              <h2>画质设置</h2>
+              <h2>压缩模式</h2>
             </div>
           </div>
+          <div className="preset-grid" role="group" aria-label="压缩模式">
+            {(
+              [
+                ["smart", "智能压缩"],
+                ["custom", "自定义"],
+                ["lossless", "无损优先"],
+                ["small", "体积优先"],
+              ] as const
+            ).map(([mode, title]) => (
+              <button
+                key={mode}
+                aria-pressed={settings.mode === mode}
+                onClick={() => {
+                  const next = { ...settings, mode };
+                  if (mode !== "custom") {
+                    if (
+                      next.target !== null &&
+                      (!Number.isFinite(next.target) ||
+                        next.target < 0 ||
+                        next.target > 100)
+                    ) {
+                      next.target = null;
+                      setTargetText("85");
+                    }
+                    if (
+                      !Number.isInteger(next.jpeg.quality) ||
+                      next.jpeg.quality < 1 ||
+                      next.jpeg.quality > 100
+                    )
+                      next.jpeg = defaults.jpeg;
+                    if (
+                      !Number.isInteger(next.webp.quality) ||
+                      next.webp.quality < 0 ||
+                      next.webp.quality > 100
+                    )
+                      next.webp = {
+                        ...next.webp,
+                        quality: defaults.webp.quality,
+                      };
+                  }
+                  setSettings(next);
+                }}
+              >
+                {title}
+              </button>
+            ))}
+          </div>
+          <p className="preset-help">
+            {
+              {
+                smart:
+                  "自动分析每张图片。少色和透明图优先无损，照片按细节调整质量，WebP 保持原编码类型。",
+                custom:
+                  "分别设置三种格式的参数。混合导入时，各格式使用对应的设置。",
+                lossless:
+                  "PNG 和 WebP 使用无损编码，JPEG 保留原始字节。文件元数据可能变化。",
+                small:
+                  "PNG 使用较低的感知目标，JPEG 质量 74，WebP 使用有损质量 70，可能损失细节。",
+              }[settings.mode]
+            }
+          </p>
           <label className="extra-option">
             目标上限 KB
             <input
@@ -657,14 +719,34 @@ export default function App() {
             />
           </label>
           {settings.sizeKb !== null && (
-            <small>允许逐步降低有损质量，最多降 30 点。未达标不写入。</small>
+            <small>
+              {settings.mode === "lossless"
+                ? "不降低质量，未达标不写入。"
+                : "允许逐步降低有损质量，最多降 30 点。未达标不写入。"}
+            </small>
           )}
-          <FormatSettings
-            settings={settings}
-            onChange={setSettings}
-            targetText={targetText}
-            onTargetTextChange={setTargetText}
-          />
+          {settings.mode === "custom" && (
+            <FormatSettings
+              settings={settings}
+              onChange={setSettings}
+              targetText={targetText}
+              onTargetTextChange={setTargetText}
+            />
+          )}
+          <label
+            className="check-row png-depth-option"
+            title="转为 8 位可能损失颜色精度。"
+          >
+            <input
+              type="checkbox"
+              checked={settings.allow16Bit}
+              onChange={(e) =>
+                setSettings({ ...settings, allow16Bit: e.target.checked })
+              }
+            />
+            允许导入 16 位 PNG<span className="depth-note">有损时转 8 位</span>
+          </label>
+
           <div
             className="shared-settings"
             role="group"

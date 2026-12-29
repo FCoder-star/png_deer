@@ -1,4 +1,5 @@
 export interface Settings {
+  mode: "smart" | "custom" | "lossless" | "small";
   speed: "smart" | "fast" | "fine" | "lossless";
   sizeKb: number | null;
   backup: boolean;
@@ -41,6 +42,7 @@ export interface Task {
   outputPath: string | null;
   outputBytes: number | null;
   outputBitDepth: number | null;
+  strategy?: string | null;
   outcome: string | null;
   elapsedMs: number | null;
 }
@@ -75,6 +77,7 @@ export interface ImportResult {
   report: ImportReport;
 }
 export const defaults: Settings = {
+  mode: "smart",
   speed: "smart",
   sizeKb: null,
   backup: false,

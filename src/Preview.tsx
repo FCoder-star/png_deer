@@ -1,5 +1,6 @@
+import InspectPixels from "./InspectPixels";
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { previewData } from "./previewData";
 import Icon from "./Icon";
 import { bytes, formatNames, outcomeNames } from "./types";
 import type { PreviewPayload, Task } from "./types";
@@ -13,6 +14,8 @@ export default function Preview({
   const [original, setOriginal] = useState<PreviewPayload | null>(null);
   const [result, setResult] = useState<PreviewPayload | null>(null);
   const [error, setError] = useState("");
+  const [heat, setHeat] = useState(false),
+    [lens, setLens] = useState(false);
   const [split, setSplit] = useState(50);
   const [bg, setBg] = useState("checker");
   const [zoom, setZoom] = useState(0);
@@ -33,12 +36,19 @@ export default function Preview({
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
     let active = true;
+    const urls: string[] = [];
+    const load = async (args: Parameters<typeof previewData>[0]) => {
+      const data = await previewData(args);
+      if (active) urls.push(data.dataUrl);
+      else URL.revokeObjectURL(data.dataUrl);
+      return data;
+    };
     setOriginal(null);
     setResult(null);
     setError("");
     void (async () => {
       try {
-        const a = await invoke<PreviewPayload>("preview_image", {
+        const a = await load({
           id: task.id,
           output: replacedSource,
           full: fullMode,
@@ -46,7 +56,7 @@ export default function Preview({
         if (!active) return;
         setOriginal(a);
         if (task.outputPath && !replacedSource) {
-          const b = await invoke<PreviewPayload>("preview_image", {
+          const b = await load({
             id: task.id,
             output: true,
             full: fullMode,
@@ -62,6 +72,7 @@ export default function Preview({
     })();
     return () => {
       active = false;
+      urls.forEach((u) => URL.revokeObjectURL(u));
     };
   }, [
     task.id,
@@ -106,6 +117,22 @@ export default function Preview({
             </button>
           ))}
         </div>
+        <div className="segmented">
+          {result && (
+            <button
+              className={heat ? "active" : ""}
+              onClick={() => setHeat(!heat)}
+            >
+              差异图
+            </button>
+          )}
+          <button
+            className={lens ? "active" : ""}
+            onClick={() => setLens(!lens)}
+          >
+            放大镜
+          </button>
+        </div>
         <label className="zoom-label">
           缩放
           <select
@@ -122,7 +149,9 @@ export default function Preview({
           {replacedSource
             ? "原图已覆盖，仅显示压缩结果"
             : result
-              ? "拖动分界线查看差异"
+              ? heat
+                ? "越亮差异越大"
+                : "拖动分界线查看差异"
               : task.outputPath && original
                 ? "正在读取压缩结果…"
                 : "原图预览"}
@@ -158,7 +187,14 @@ export default function Preview({
                   setError("无法显示原图，文件可能已经移走或损坏。")
                 }
               />
-              {result && (
+              <InspectPixels
+                original={original}
+                result={result}
+                heat={heat}
+                lens={lens}
+                split={split}
+              />
+              {result && !heat && (
                 <>
                   <img
                     className="result-image"
@@ -227,7 +263,7 @@ export default function Preview({
             </div>
           )}
         </div>
-        {original && (
+        {original && !heat && (
           <>
             <span className="image-label original">
               {replacedSource ? "压缩后" : "原图"}

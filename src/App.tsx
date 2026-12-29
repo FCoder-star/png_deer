@@ -1,3 +1,7 @@
+import VirtualRows from "./VirtualRows";
+import { useQueueUpdates } from "./useQueueUpdates";
+import BatchStats from "./BatchStats";
+import Recovery from "./Recovery";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -5,7 +9,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon";
 import Preview from "./Preview";
-import Thumbnail from "./Thumbnail";
+import TaskRow, { type TaskMenu } from "./TaskRow";
 import CompressionProgress from "./CompressionProgress";
 import HeaderParticles from "./HeaderParticles";
 import FormatSettings from "./FormatSettings";
@@ -13,9 +17,6 @@ import {
   bytes,
   defaults,
   emptySnapshot,
-  outcomeNames,
-  statusNames,
-  formatNames,
   normalizeSettings,
   importSummary,
   validateSettings,
@@ -61,6 +62,9 @@ export default function App() {
   const refresh = useCallback(async () => {
     if (native) acceptSnapshot(await invoke<Snapshot>("get_snapshot"));
   }, [acceptSnapshot]);
+  useQueueUpdates(setSnapshot, refresh);
+  const [reason, setReason] = useState("");
+  const [menu, setMenu] = useState<TaskMenu | null>(null);
   const command = useCallback(
     async (name: string, args?: Record<string, unknown>) => {
       if (!native) {
@@ -105,6 +109,7 @@ export default function App() {
         acceptSnapshot(imported.snapshot);
         setNotice(importSummary(imported.report));
         setImportReport(imported.report);
+        return !imported.report.cancelled;
       } catch (e) {
         setError(String(e));
       } finally {
@@ -223,7 +228,11 @@ export default function App() {
     }
   };
   const validate = () => {
-    if (settings.target !== null && !targetText.trim())
+    if (
+      settings.speed !== "lossless" &&
+      settings.target !== null &&
+      !targetText.trim()
+    )
       return "PNG 感知质量目标不能为空。";
     return validateSettings(settings);
   };
@@ -288,8 +297,20 @@ export default function App() {
     0,
   );
   const saved = Math.max(0, totalBefore - totalAfter);
+  const errors = Array.from(
+    new Set(
+      snapshot.tasks.flatMap((t) =>
+        t.status === "failed" && t.error ? [t.error] : [],
+      ),
+    ),
+  );
   const visible = snapshot.tasks.filter(
-    (t) => filter === "all" || t.status === filter,
+    (t) =>
+      filter === "all" ||
+      (t.status === filter &&
+        (filter !== "failed" ||
+          !errors.includes(reason) ||
+          t.error === reason)),
   );
   const finished = snapshot.tasks.filter((t) =>
     ["completed", "failed", "skipped"].includes(t.status),
@@ -299,7 +320,52 @@ export default function App() {
     ? snapshot.tasks.find((task) => task.id === preview.id)
     : undefined;
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onClick={() => setMenu(null)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") setMenu(null);
+      }}
+      onWheelCapture={() => setMenu(null)}
+    >
+      {menu && (
+        <div className="task-menu" style={{ left: menu.x, top: menu.y }}>
+          <button onClick={() => setPreview(menu.task)}>预览图片</button>
+          <button
+            onClick={() => void command("reveal_source", { id: menu.task.id })}
+          >
+            定位原图
+          </button>
+          <button
+            onClick={() =>
+              void navigator.clipboard
+                .writeText(menu.task.path)
+                .catch(() => setError("复制失败"))
+            }
+          >
+            复制原图路径
+          </button>
+          {menu.task.outputPath && (
+            <button
+              onClick={() =>
+                void command("reveal_output", { id: menu.task.id })
+              }
+            >
+              定位输出
+            </button>
+          )}
+          <button
+            disabled={
+              locked ||
+              menu.task.status === "skipped" ||
+              menu.task.outputPath === menu.task.path
+            }
+            onClick={() => void command("requeue", { id: menu.task.id })}
+          >
+            按新设置重新排队
+          </button>
+        </div>
+      )}
       <header className="app-header">
         <a className="brand" href="#" aria-label="PNGDeer 首页">
           <span className="brand-mark">
@@ -315,6 +381,7 @@ export default function App() {
         </a>
         {snapshot.running ? (
           <CompressionProgress
+            paused={snapshot.paused}
             finished={finished}
             total={snapshot.tasks.length}
             stopping={snapshot.stopping}
@@ -458,10 +525,19 @@ export default function App() {
                 <button
                   className="text-button"
                   disabled={locked}
-                  onClick={() => void command("retry_failed")}
+                  onClick={() =>
+                    void command("retry_failed", {
+                      reason:
+                        filter === "failed" && errors.includes(reason)
+                          ? reason
+                          : null,
+                    })
+                  }
                 >
                   <Icon name="refresh" size={14} />
-                  重试失败
+                  {filter === "failed" && errors.includes(reason)
+                    ? "重试此类"
+                    : "重试失败"}
                 </button>
               )}
               <button
@@ -493,6 +569,19 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              {filter === "failed" && errors.length > 0 && (
+                <select
+                  aria-label="失败原因"
+                  className="failure-reason"
+                  value={errors.includes(reason) ? reason : ""}
+                  onChange={(e) => setReason(e.target.value)}
+                >
+                  <option value="">所有失败原因</option>
+                  {errors.map((e) => (
+                    <option key={e}>{e}</option>
+                  ))}
+                </select>
+              )}
               <div className="task-table">
                 <div className="table-header">
                   <span>图片</span>
@@ -501,105 +590,20 @@ export default function App() {
                   <span>状态</span>
                   <span />
                 </div>
-                <div className="table-body">
-                  {visible.map((task) => (
-                    <div
-                      className={`task-row ${selected === task.id ? "selected" : ""}`}
+                <VirtualRows key={filter + reason} tasks={visible}>
+                  {(task) => (
+                    <TaskRow
                       key={task.id}
-                      onClick={() => setSelected(task.id)}
-                    >
-                      <button
-                        className="task-file"
-                        title={task.path}
-                        onClick={() => setPreview(task)}
-                        disabled={!task.width}
-                      >
-                        <Thumbnail
-                          key={`${task.id}:${task.fingerprint}:${task.modifiedMs}`}
-                          task={task}
-                        />
-                        <span>
-                          <strong>{task.name}</strong>
-                          <small>
-                            {task.format && `${formatNames[task.format]} · `}
-                            {task.width
-                              ? `${task.displayWidth || task.width} × ${task.displayHeight || task.height}`
-                              : "无法读取尺寸"}
-                            {task.elapsedMs != null
-                              ? ` · ${(task.elapsedMs / 1000).toFixed(1)} 秒`
-                              : ""}
-                          </small>
-                        </span>
-                      </button>
-                      <span className="size-cell">{bytes(task.bytes)}</span>
-                      <span className="size-cell">
-                        {task.outputBytes != null ? (
-                          <>
-                            {bytes(task.outputBytes)}
-                            <small className="saved-percent">
-                              {task.bytes
-                                ? `−${Math.max(0, ((task.bytes - task.outputBytes) / task.bytes) * 100).toFixed(1)}%`
-                                : "—"}
-                            </small>
-                          </>
-                        ) : (
-                          "—"
-                        )}
-                      </span>
-                      <span
-                        className={`task-status ${task.status} ${task.outcome === "miss" ? "warning" : ""}`}
-                        title={task.error || ""}
-                      >
-                        <span
-                          className={
-                            task.status === "processing"
-                              ? "spinner"
-                              : "status-dot"
-                          }
-                        />
-                        {task.status === "completed"
-                          ? (task.bitDepth === 16 &&
-                            task.outputBitDepth != null &&
-                            task.outputBitDepth !== 16
-                              ? "已转 8 位 · "
-                              : "") +
-                            (outcomeNames[task.outcome ?? "hit"] || "已完成")
-                          : statusNames[task.status]}
-                        {task.error && <small>{task.error}</small>}
-                      </span>
-                      <div className="row-actions">
-                        {task.outputPath && (
-                          <button
-                            className="icon-button"
-                            title="在文件夹中显示"
-                            aria-label={`定位 ${task.name}`}
-                            onClick={() =>
-                              void command("reveal_output", { id: task.id })
-                            }
-                          >
-                            <Icon name="folder" size={16} />
-                          </button>
-                        )}
-                        {task.status !== "processing" && (
-                          <button
-                            className="icon-button"
-                            disabled={snapshot.running}
-                            title="移除任务"
-                            aria-label={`移除 ${task.name}`}
-                            onClick={() =>
-                              void command("remove_task", { id: task.id })
-                            }
-                          >
-                            <Icon name="x" size={15} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {!visible.length && (
-                    <div className="filtered-empty">没有符合条件的任务</div>
+                      task={task}
+                      selected={selected === task.id}
+                      locked={locked}
+                      setMenu={setMenu}
+                      setSelected={setSelected}
+                      setPreview={setPreview}
+                      command={command}
+                    />
                   )}
-                </div>
+                </VirtualRows>
               </div>
             </>
           ) : (
@@ -614,12 +618,36 @@ export default function App() {
           )}
         </section>
         <aside className="settings-panel">
+          <Recovery
+            tasks={snapshot.tasks}
+            locked={locked}
+            restore={importPaths}
+          />
           <div className="settings-title">
             <div>
               <Icon name="settings" />
               <h2>画质设置</h2>
             </div>
           </div>
+          <label className="extra-option">
+            目标上限 KB
+            <input
+              type="number"
+              min="1"
+              max="131072"
+              placeholder="可选"
+              value={settings.sizeKb ?? ""}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  sizeKb: e.target.value ? Number(e.target.value) : null,
+                })
+              }
+            />
+          </label>
+          {settings.sizeKb !== null && (
+            <small>允许逐步降低有损质量，最多降 30 点。未达标不写入。</small>
+          )}
           <FormatSettings
             settings={settings}
             onChange={setSettings}
@@ -710,9 +738,16 @@ export default function App() {
                 </>
               )}
               {settings.outputMode === "overwrite" && (
-                <p className="setting-help">
-                  开始前需确认，压缩结果将替换原图。
-                </p>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.backup}
+                    onChange={(e) =>
+                      setSettings({ ...settings, backup: e.target.checked })
+                    }
+                  />
+                  覆盖前保留 .bak 备份（重名中止）
+                </label>
               )}
               {settings.outputMode === "suffix" && (
                 <label className="input-label">
@@ -775,9 +810,23 @@ export default function App() {
             <div className="batch-progress">
               <span>
                 {finished} / {snapshot.tasks.length} 已处理
+                {snapshot.running && !snapshot.paused && (
+                  <BatchStats
+                    finished={finished}
+                    total={snapshot.tasks.length}
+                  />
+                )}
               </span>
               <progress max={snapshot.tasks.length} value={finished} />
             </div>
+          )}
+          {snapshot.running && !snapshot.stopping && (
+            <button
+              className="text-button"
+              onClick={() => void command("pause_queue")}
+            >
+              {snapshot.paused ? "继续" : "暂停"}
+            </button>
           )}
           {snapshot.running ? (
             <button
@@ -870,7 +919,7 @@ export default function App() {
             <Icon name="clock" size={28} />
             <h2 id="close-title">任务仍在处理中</h2>
             <p>
-              完成当前图片后再退出，剩余队列不会保留。已确认的原图覆盖不会撤销。
+              完成已启动的图片后退出。仅开启路径记录时可重新导入剩余任务。已确认的原图覆盖不会撤销。
             </p>
             <div>
               <button className="button" onClick={() => setClosePrompt(false)}>

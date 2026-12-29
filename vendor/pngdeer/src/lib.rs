@@ -119,7 +119,7 @@ pub fn compress(input: &[u8], settings: &Settings) -> Result<Compressed, Error> 
 }
 
 /// `compress` of a file already decoded.
-fn compress_decoded(input: &[u8], bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
+pub fn compress_decoded(input: &[u8], bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
     let (w, h) = (bitmap.width, bitmap.height);
     let (searched, mut report) = search::run(&bitmap.pixels, w, h, settings)?;
     let tick = || settings.clock.map_or(0.0, |c| c());

@@ -8,6 +8,7 @@ pub struct Snapshot {
     pub tasks: Vec<Task>,
     pub running: bool,
     pub stopping: bool,
+    pub paused: bool,
     pub scanning: bool,
     pub settings: Settings,
     pub revision: u64,
@@ -17,10 +18,12 @@ pub struct Queue {
     pub tasks: Vec<Task>,
     pub running: bool,
     pub stopping: bool,
+    pub paused: bool,
     pub scanning: bool,
     pub settings: Settings,
     pub revision: u64,
-    frozen: HashMap<String, Settings>,
+    cursor: usize,
+    pub(super) frozen: HashMap<String, Settings>,
 }
 
 impl Queue {
@@ -29,6 +32,8 @@ impl Queue {
             tasks: Vec::new(),
             running: false,
             stopping: false,
+            paused: false,
+            cursor: 0,
             scanning: false,
             settings,
             revision: 0,
@@ -40,6 +45,7 @@ impl Queue {
             tasks: self.tasks.clone(),
             running: self.running,
             stopping: self.stopping,
+            paused: self.paused,
             scanning: self.scanning,
             settings: self.settings.clone(),
             revision: self.revision,
@@ -50,8 +56,14 @@ impl Queue {
         self.import_report(tasks, &mut ImportReport::default());
     }
     pub fn import_report(&mut self, tasks: Vec<Task>, report: &mut ImportReport) {
+        let mut positions: HashMap<_, _> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
         for task in tasks {
-            if let Some(index) = self.tasks.iter().position(|t| t.id == task.id) {
+            if let Some(index) = positions.get(&task.id).copied() {
                 let old = &self.tasks[index];
                 if old.fingerprint != task.fingerprint
                     || old.modified_ms != task.modified_ms
@@ -66,6 +78,7 @@ impl Queue {
                 }
             } else {
                 self.frozen.remove(&task.id);
+                positions.insert(task.id.clone(), self.tasks.len());
                 self.tasks.push(task);
                 report.added += 1;
             }
@@ -73,6 +86,7 @@ impl Queue {
     }
     pub fn overwrite_count(&self, settings: &Settings) -> Result<usize, String> {
         let mut count = 0;
+        let mut checked = std::collections::HashSet::new();
         if settings.output_mode.as_deref() == Some("directory") {
             pngdeer_desktop_core::validate_output_directory(
                 &self.tasks,
@@ -81,7 +95,9 @@ impl Queue {
         }
         for task in self.tasks.iter().filter(|t| t.status == "waiting") {
             let effective = self.frozen.get(&task.id).unwrap_or(settings);
-            if effective.output_mode.as_deref() == Some("directory") {
+            if effective.output_mode.as_deref() == Some("directory")
+                && checked.insert(effective.output_dir.as_deref())
+            {
                 pngdeer_desktop_core::validate_output_directory(
                     &self.tasks,
                     effective.output_dir.as_deref().ok_or("请选择输出目录")?,
@@ -107,20 +123,57 @@ impl Queue {
                     .or_insert_with(|| settings.clone());
             }
         }
+        self.cursor = 0;
+        self.paused = false;
         self.running = true;
         self.stopping = false;
         Ok(())
+    }
+    pub fn peek(&self) -> Option<usize> {
+        (self.cursor..self.tasks.len()).find(|&i| self.tasks[i].status == "waiting")
+    }
+    pub fn claim(&mut self, slots: usize, available: u64) -> Vec<(usize, Task, Settings)> {
+        let mut batch = Vec::new();
+        // Reserve three quarters of available RAM for the OS, previews and
+        // codec overhead. Admit at least one bounded image to avoid starvation.
+        let mut budget = (available / 4).min(768 * 1024 * 1024);
+        if self.stopping || self.peek().is_none() {
+            self.next();
+            return batch;
+        }
+        if self.paused {
+            return batch;
+        }
+        while batch.len() < slots {
+            let Some(i) = self.peek() else { break };
+            let t = &self.tasks[i];
+            let cost =
+                64 * 1024 * 1024 + 64 * u64::from(t.width) * u64::from(t.height) + 4 * t.bytes;
+            if !batch.is_empty() && cost > budget {
+                break;
+            }
+            let Some((task, s)) = self.next() else { break };
+            batch.push((i, task, s));
+            budget = budget.saturating_sub(cost);
+            if budget == 0 {
+                break;
+            }
+        }
+        batch
     }
     pub fn next(&mut self) -> Option<(Task, Settings)> {
         if !self.running {
             return None;
         }
         if self.stopping {
+            self.paused = false;
             self.running = false;
             self.stopping = false;
             return None;
         }
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.status == "waiting") {
+        if let Some(i) = self.peek() {
+            self.cursor = i + 1;
+            let task = &mut self.tasks[i];
             task.status = "processing".into();
             task.error = None;
             return Some((
@@ -131,11 +184,17 @@ impl Queue {
                     .unwrap_or_else(|| self.settings.clone()),
             ));
         }
+        self.paused = false;
         self.running = false;
         None
     }
+    #[cfg(test)]
     pub fn finish(&mut self, id: &str, result: Result<Task, String>) {
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+        let i = self.tasks.iter().position(|t| t.id == id).unwrap();
+        self.finish_at(i, result);
+    }
+    pub fn finish_at(&mut self, i: usize, result: Result<Task, String>) {
+        if let Some(task) = self.tasks.get_mut(i) {
             match result {
                 Ok(done) => *task = done,
                 Err(error) => {
@@ -145,12 +204,13 @@ impl Queue {
             }
         }
     }
-    pub fn retry(&mut self) -> Result<(), String> {
+    pub fn retry(&mut self, reason: Option<&str>) -> Result<(), String> {
         if self.running || self.scanning {
             return Err("请等待当前任务结束".into());
         }
         for task in &mut self.tasks {
-            if task.status == "failed" {
+            if task.status == "failed" && (reason.is_none() || reason == task.error.as_deref()) {
+                self.frozen.remove(&task.id);
                 task.status = "waiting".into();
                 task.error = None;
             }
@@ -222,13 +282,15 @@ mod tests {
         q.import(vec![task("a"), task("b")]);
         q.start(Settings::default()).unwrap();
         q.next().unwrap();
-        assert!(q.retry().is_err());
+        assert!(q.retry(None).is_err());
         q.finish("a", Err("bad input".into()));
         let (mut second, _) = q.next().unwrap();
         second.status = "completed".into();
         q.finish("b", Ok(second));
         assert!(q.next().is_none());
-        q.retry().unwrap();
+        q.retry(Some("different")).unwrap();
+        assert_eq!(q.tasks[0].status, "failed");
+        q.retry(Some("bad input")).unwrap();
         assert_eq!(q.tasks[0].status, "waiting");
         assert_eq!(q.tasks[1].status, "completed");
     }
@@ -248,5 +310,38 @@ mod tests {
         assert_eq!(report.updated, 1);
         assert_eq!(q.tasks[0].status, "waiting");
         assert!(q.tasks[0].output_path.is_none());
+    }
+
+    #[test]
+    fn reduced_memory_limits_parallel_admission() {
+        let mut q = Queue::new(Settings::default());
+        q.import(vec![task("a"), task("b")]);
+        q.start(Settings::default()).unwrap();
+        assert_eq!(q.claim(4, 256 * 1024 * 1024).len(), 1);
+    }
+    #[test]
+    fn claims_respect_pause_memory_and_stop() {
+        let mut q = Queue::new(Settings::default());
+        let mut big = task("b");
+        big.width = 5000;
+        big.height = 4000;
+        q.import(vec![task("a"), big, task("c"), task("d"), task("e")]);
+        q.start(Settings::default()).unwrap();
+        q.paused = true;
+        assert!(q.claim(4, u64::MAX).is_empty());
+        assert!(q.running);
+        q.paused = false;
+        assert_eq!(q.claim(4, u64::MAX).len(), 1);
+        q.finish("a", Err("failed".into()));
+        assert_eq!(q.claim(4, u64::MAX).len(), 1);
+        q.finish("b", Err("failed".into()));
+        assert_eq!(q.claim(2, u64::MAX).len(), 2);
+        q.finish("d", Err("failed".into()));
+        q.finish("c", Err("failed".into()));
+        q.paused = true;
+        q.stopping = true;
+        assert!(q.claim(2, u64::MAX).is_empty());
+        assert!(!q.running);
+        assert_eq!(q.tasks[4].status, "waiting");
     }
 }

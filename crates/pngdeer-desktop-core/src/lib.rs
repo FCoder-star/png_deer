@@ -42,6 +42,9 @@ impl Default for WebpSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub backup: bool,
+    pub speed: String,
+    pub size_kb: Option<u32>,
     pub jpeg: JpegSettings,
     pub webp: WebpSettings,
     pub target: Option<f64>,
@@ -56,6 +59,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            backup: false,
+            speed: "smart".into(),
+            size_kb: None,
             jpeg: JpegSettings::default(),
             webp: WebpSettings::default(),
             target: None,
@@ -100,6 +106,11 @@ pub struct Task {
 }
 
 pub fn validate_settings(s: &Settings) -> Result<(), String> {
+    if !matches!(s.speed.as_str(), "smart" | "fast" | "fine" | "lossless")
+        || matches!(s.size_kb, Some(0 | 131073..))
+    {
+        return Err("压缩模式或目标大小无效".into());
+    }
     match s.output_mode.as_deref() {
         Some("directory") if s.output_dir.is_none() || !s.suffix.is_empty() => {
             return Err("指定目录模式需要选择目录且不使用后缀".into())
@@ -655,11 +666,26 @@ pub fn replaces_source(task: &Task, s: &Settings) -> Result<bool, String> {
     Ok(source.parent() == Some(output_parent(task, s)?.as_path()))
 }
 
+#[derive(Default)]
+pub struct OutputIndex(
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<String>>>,
+);
+
+#[cfg(test)]
 fn write_output(
     task: &Task,
     s: &Settings,
     data: &[u8],
     allow_replace: bool,
+) -> Result<PathBuf, String> {
+    write_indexed(task, s, data, allow_replace, &OutputIndex::default())
+}
+fn write_indexed(
+    task: &Task,
+    s: &Settings,
+    data: &[u8],
+    allow_replace: bool,
+    index: &OutputIndex,
 ) -> Result<PathBuf, String> {
     let parent = output_parent(task, s)?;
     let stem = Path::new(&task.path)
@@ -688,6 +714,32 @@ fn write_output(
         {
             return Err("写入前源文件已变化，请重新导入".into());
         }
+        if s.backup {
+            let original = read_limited(source)?;
+            if format!("{:x}", Sha256::digest(&original)) != task.fingerprint {
+                return Err("备份前原图已变化".into());
+            }
+            let mut copy = tempfile::Builder::new()
+                .prefix("pngdeer-")
+                .suffix(".bak")
+                .tempfile_in(&parent)
+                .map_err(|e| e.to_string())?;
+            copy.write_all(&original)
+                .and_then(|_| copy.as_file().sync_all())
+                .map_err(|e| format!("备份失败：{e}"))?;
+            let mut name = source.as_os_str().to_owned();
+            name.push(".bak");
+            copy.persist_noclobber(PathBuf::from(name))
+                .map_err(|e| format!("无法创建 .bak 备份，请检查已有备份：{}", e.error))?;
+            drop(original);
+            let current = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+            if !current.is_file()
+                || stamp(&current) != task.modified_ms
+                || format!("{:x}", Sha256::digest(read_limited(source)?)) != task.fingerprint
+            {
+                return Err("备份时原图已变化".into());
+            }
+        }
         temp.as_file()
             .set_permissions(metadata.permissions())
             .map_err(|e| e.to_string())?;
@@ -696,6 +748,17 @@ fn write_output(
             .map_err(|e| format!("无法替换原图：{}", e.error))?;
         return Ok(source.to_path_buf());
     }
+    let mut dirs = index.0.lock().map_err(|_| "目录索引不可用")?;
+    let names = match dirs.entry(parent.clone()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(
+            fs::read_dir(&parent)
+                .map_err(|e| e.to_string())?
+                .map(|v| v.map(|f| f.file_name().to_string_lossy().to_lowercase()))
+                .collect::<std::io::Result<_>>()
+                .map_err(|e| e.to_string())?,
+        ),
+    };
     for n in 0..10_000 {
         let extension = match task.format.as_deref() {
             Some("jpeg")
@@ -720,18 +783,18 @@ fn write_output(
         };
         let candidate = parent.join(&filename);
         // Explicit cross-platform case-insensitive conflict handling, in addition to atomic no-clobber.
-        let collision = fs::read_dir(&parent)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().to_lowercase() == filename.to_lowercase());
-        if collision {
+        let key = filename.to_lowercase();
+        if names.contains(&key) {
             continue;
         }
         if candidate == Path::new(&task.path) {
             return Err("输出不得覆盖原图".into());
         }
         match temp.persist_noclobber(&candidate) {
-            Ok(_) => return Ok(candidate),
+            Ok(_) => {
+                names.insert(key);
+                return Ok(candidate);
+            }
             Err(e) => {
                 if e.error.kind() == std::io::ErrorKind::AlreadyExists {
                     temp = e.file;
@@ -752,6 +815,14 @@ pub fn process_with_overwrite(
     task: &Task,
     s: &Settings,
     allow_replace: bool,
+) -> Result<Task, String> {
+    process_indexed(task, s, allow_replace, &OutputIndex::default())
+}
+pub fn process_indexed(
+    task: &Task,
+    s: &Settings,
+    allow_replace: bool,
+    index: &OutputIndex,
 ) -> Result<Task, String> {
     validate_settings(s)?;
     if replaces_source(task, s)? && !allow_replace {
@@ -790,39 +861,109 @@ pub fn process_with_overwrite(
     if meta_after.len() != task.bytes || stamp(&meta_after) != task.modified_ms {
         return Err("读取期间源文件已变化，请重新导入".into());
     }
-    let (candidate, candidate_outcome) = if header.format == "png" {
-        let settings = pngdeer::Settings {
-            target: s.target,
-            preview_pixels: if s.fine_search {
-                0
-            } else {
-                pngdeer::PREVIEW_PIXELS
-            },
-            ..Default::default()
-        };
-        if header.width.min(header.height) < 8 {
-            (data.clone(), "original".to_string())
+    let limit = s.size_kb.map(|v| v as usize * 1024).unwrap_or(usize::MAX);
+    if header.format != "png" && s.size_kb.is_some() && data.len() <= limit {
+        // Even files already below the cap must pass entropy decoding.
+        formats::decode(&data, &header)?;
+    }
+    let mut best = None;
+    let mut outcome = String::from("original");
+    let png = header.format == "png";
+    let lossless = png && s.speed == "lossless";
+    if !(png && header.width.min(header.height) < 8) && (s.size_kb.is_none() || data.len() > limit)
+    {
+        // Reuse the same original pixels for every size attempt. Never
+        // recompress an earlier lossy candidate.
+        let bitmap = if png && !lossless {
+            Some(pngdeer::codec::decode(&data).map_err(|e| format!("解码失败：{e}"))?)
         } else {
-            let r = pngdeer::compress(&data, &settings).map_err(|e| format!("压缩失败：{e}"))?;
-            (r.png, r.outcome.to_string())
+            None
+        };
+        let lossless = lossless
+            || (s.speed == "smart"
+                && !s.fine_search
+                && s.target.is_none()
+                && s.size_kb.is_none()
+                && bitmap.as_ref().is_some_and(|image| {
+                    let mut colors = HashSet::with_capacity(257);
+                    image.pixels.iter().all(|pixel| {
+                        colors.insert(*pixel);
+                        colors.len() <= 256
+                    })
+                }));
+        let mut png_target = s.target;
+        for step in [0u8, 10, 20, 30] {
+            // Stop at the quality floor instead of repeating identical encodes.
+            if step > 0 {
+                let initial = match header.format {
+                    "png" => png_target.unwrap_or(85.),
+                    "jpeg" => s.jpeg.quality as f64,
+                    _ => s.webp.quality as f64,
+                };
+                if initial - (step - 10) as f64 <= 50. {
+                    break;
+                }
+            }
+            let (candidate, kind) = if lossless {
+                use pngdeer::codec;
+                (
+                    codec::with_chunks(
+                        &codec::optimize(&data).map_err(|e| e.to_string())?,
+                        &codec::color_chunks(&data),
+                    ),
+                    "lossless",
+                )
+            } else if let Some(image) = bitmap.as_ref() {
+                let settings = pngdeer::Settings {
+                    target: if step == 0 {
+                        s.target
+                    } else {
+                        Some((png_target.unwrap_or(85.) - step as f64).max(50.))
+                    },
+                    preview_pixels: match s.speed.as_str() {
+                        "fast" => 90000,
+                        "fine" => 0,
+                        _ if s.fine_search => 0,
+                        _ => pngdeer::PREVIEW_PIXELS,
+                    },
+                    ..Default::default()
+                };
+                let r = pngdeer::compress_decoded(&data, image, &settings)
+                    .map_err(|e| format!("压缩失败：{e}"))?;
+                png_target.get_or_insert(r.report.target);
+                (r.png, r.outcome)
+            } else {
+                let quality = |q: u8| q.saturating_sub(step).max(q.min(50));
+                (
+                    formats::compress(
+                        &data,
+                        header.format,
+                        quality(s.jpeg.quality),
+                        &s.webp.mode,
+                        quality(s.webp.quality),
+                    )?,
+                    "compressed",
+                )
+            };
+            if candidate.len() < best.as_ref().map_or(data.len(), Vec::len) {
+                best = Some(candidate);
+                outcome = kind.into();
+            }
+            if best.as_ref().map_or(data.len(), Vec::len) <= limit
+                || lossless
+                || (header.format == "webp"
+                    && (s.webp.mode == "lossless"
+                        || (s.webp.mode == "preserve"
+                            && task.webp_encoding.as_deref() == Some("lossless"))))
+            {
+                break;
+            }
         }
-    } else {
-        (
-            formats::compress(
-                &data,
-                header.format,
-                s.jpeg.quality,
-                &s.webp.mode,
-                s.webp.quality,
-            )?,
-            "compressed".into(),
-        )
-    };
-    let (output_bytes, outcome) = if candidate.len() >= data.len() {
-        (data.clone(), "original".to_string())
-    } else {
-        (candidate, candidate_outcome)
-    };
+    }
+    let output_bytes = best.as_deref().unwrap_or(&data);
+    if output_bytes.len() > limit {
+        return Err("未达到目标大小，请调高体积上限或调整质量".into());
+    }
     let output_header = inspect_image(&output_bytes)?;
     if output_header.format != header.format
         || (output_header.width, output_header.height) != (header.width, header.height)
@@ -838,7 +979,11 @@ pub fn process_with_overwrite(
             return Err("输出尺寸与原图不一致".into());
         }
     }
-    let output = write_output(task, s, &output_bytes, allow_replace)?;
+    let output = if outcome == "original" && replaces_source(task, s)? {
+        path.to_path_buf()
+    } else {
+        write_indexed(task, s, output_bytes, allow_replace, index)?
+    };
     let mut done = task.clone();
     done.status = "completed".into();
     done.error = None;

@@ -463,7 +463,7 @@ fn strict_jpeg_errors() -> mozjpeg_sys::jpeg_error_mgr {
     error.emit_message = Some(jpeg_message);
     error
 }
-fn decode(data: &[u8], i: &FormatInfo) -> Result<Vec<[u8; 4]>, String> {
+pub(super) fn decode(data: &[u8], i: &FormatInfo) -> Result<Vec<[u8; 4]>, String> {
     let pixels = if i.format == "jpeg" {
         jpeg_guard(|| {
             let decoder = mozjpeg::Decompress::with_err(strict_jpeg_errors())

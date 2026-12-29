@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import Icon from "./Icon";
-import type { PreviewPayload, Task } from "./types";
+import { previewData } from "./previewData";
+import type { Task } from "./types";
 
 // Queue small previews one at a time, dropping work when rows leave the viewport.
 let pending = Promise.resolve();
@@ -11,7 +12,10 @@ export default function Thumbnail({ task }: { task: Task }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (!isTauri() || !task.width || !element.current) return;
-    let active = true;
+    let active = true,
+      url = "";
+    setSource("");
+    setFailed(false);
     let visible = false;
     let queued = false;
     let loaded = false;
@@ -23,11 +27,24 @@ export default function Thumbnail({ task }: { task: Task }) {
         queued = false;
         if (!active || !visible) return;
         try {
-          const data = await invoke<PreviewPayload>("preview_image", {
-            id: task.id,
-            output: false,
-            maxSide: 96,
-          });
+          const data = await previewData(
+            {
+              id: task.id,
+              output: task.path === task.outputPath,
+              maxSide: 96,
+            },
+            JSON.stringify([
+              task.id,
+              task.fingerprint,
+              task.outputPath,
+              task.elapsedMs,
+            ]),
+          );
+          if (!active) {
+            URL.revokeObjectURL(data.dataUrl);
+            return;
+          }
+          url = data.dataUrl;
           if (active) {
             loaded = true;
             setSource(data.dataUrl);
@@ -44,9 +61,10 @@ export default function Thumbnail({ task }: { task: Task }) {
     observer.observe(element.current);
     return () => {
       active = false;
+      URL.revokeObjectURL(url);
       observer.disconnect();
     };
-  }, [task.id, task.width]);
+  }, [task.id, task.width, task.fingerprint, task.outputPath === task.path]);
   return (
     <span
       ref={element}

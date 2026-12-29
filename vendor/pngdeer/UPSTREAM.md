@@ -12,6 +12,7 @@ Local integration changes:
 - fast-ssim2 dependency redirected to the vendored patched crate.
 - Automatic binaries disabled; desktop uses the library only.
 - Check-cfg recognizes disabled upstream WebP helper guards; no WebP feature is enabled.
-- WebP feature/dependency and its two lib.rs module/export declarations removed; this product supports PNG only. PNG algorithm source is unchanged.
+- WebP feature/dependency and its two lib.rs module/export declarations removed; the desktop adapter handles JPEG and WebP separately.
+- Made the existing compress_decoded function public so target-size attempts can reuse one decoded bitmap. Its implementation is unchanged.
 
 See vendor/fast-ssim2/PATCHES.md for upstream dependency patches.

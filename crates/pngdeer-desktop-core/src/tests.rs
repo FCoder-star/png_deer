@@ -762,3 +762,83 @@ fn saving_modes_enforce_explicit_intent() {
     settings.output_dir = Some(tempfile::tempdir().unwrap().path().to_string_lossy().into());
     assert!(validate_settings(&settings).is_ok());
 }
+
+#[test]
+fn backup_is_exact_and_never_clobbered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), "a.png");
+    let original = fs::read(&path).unwrap();
+    let s = Settings {
+        backup: true,
+        suffix: String::new(),
+        ..Default::default()
+    };
+    let get = || {
+        scan(&[path.to_string_lossy().into()], &s)
+            .unwrap()
+            .remove(0)
+    };
+    let replacement = png_bytes(16, 16, png::BitDepth::Eight);
+    write_output(&get(), &s, &replacement, true).unwrap();
+    assert!(write_output(&get(), &s, &original, true).is_err());
+    assert_eq!(fs::read(dir.path().join("a.png.bak")).unwrap(), original);
+    assert_eq!(fs::read(path).unwrap(), replacement);
+}
+#[test]
+fn lossless_preserves_pixels_and_size_failure_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.png");
+    let input = png_bytes(256, 256, png::BitDepth::Eight);
+    fs::write(&path, &input).unwrap();
+    let mut s = Settings {
+        speed: "lossless".into(),
+        size_kb: Some(1),
+        ..Default::default()
+    };
+    let task = scan(&[path.to_string_lossy().into()], &s)
+        .unwrap()
+        .remove(0);
+    assert!(process(&task, &s).unwrap_err().contains("目标大小"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    s.size_kb = None;
+    let out = process(&task, &s).unwrap();
+    let bytes = fs::read(out.output_path.unwrap()).unwrap();
+    assert_eq!(
+        pngdeer::codec::decode(&input).unwrap().pixels,
+        pngdeer::codec::decode(&bytes).unwrap().pixels
+    );
+}
+#[test]
+fn shared_index_handles_competing_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), "input.png");
+    let s = Settings::default();
+    let t = scan(&[path.to_string_lossy().into()], &s)
+        .unwrap()
+        .remove(0);
+    let index = OutputIndex::default();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| write_indexed(&t, &s, b"export", false, &index).unwrap());
+        }
+    });
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+#[test]
+fn smart_mode_preserves_flat_graphics() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("icon.png");
+    let pixels = (0..1024)
+        .map(|i| pngdeer::RGBA::new(100, 10, 20, if i % 2 == 0 { 0 } else { 255 }))
+        .collect::<Vec<_>>();
+    fs::write(&p, pngdeer::codec::encode_rgba(&pixels, 32, 32)).unwrap();
+    let s = Settings::default();
+    let task = scan(&[p.to_string_lossy().into()], &s).unwrap().remove(0);
+    let out = process(&task, &s).unwrap();
+    assert!(matches!(
+        out.outcome.as_deref(),
+        Some("original" | "lossless")
+    ));
+    let output = fs::read(out.output_path.unwrap()).unwrap();
+    assert_eq!(pngdeer::codec::decode(&output).unwrap().pixels, pixels);
+}

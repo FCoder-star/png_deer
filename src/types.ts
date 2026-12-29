@@ -1,4 +1,7 @@
 export interface Settings {
+  speed: "smart" | "fast" | "fine" | "lossless";
+  sizeKb: number | null;
+  backup: boolean;
   target: number | null;
   fineSearch: boolean;
   recursive: boolean;
@@ -44,6 +47,7 @@ export interface Task {
 export interface Snapshot {
   tasks: Task[];
   running: boolean;
+  paused?: boolean;
   stopping: boolean;
   scanning: boolean;
   revision: number;
@@ -71,6 +75,9 @@ export interface ImportResult {
   report: ImportReport;
 }
 export const defaults: Settings = {
+  speed: "smart",
+  sizeKb: null,
+  backup: false,
   target: null,
   fineSearch: false,
   recursive: true,
@@ -101,6 +108,13 @@ export function normalizeSettings(settings: Partial<Settings>): Settings {
   };
 }
 export function validateSettings(settings: Settings): string | null {
+  if (
+    settings.sizeKb !== null &&
+    (!Number.isInteger(settings.sizeKb) ||
+      settings.sizeKb < 1 ||
+      settings.sizeKb > 131072)
+  )
+    return "目标大小须为 1–131072 KB 的整数";
   if (settings.outputMode === "directory" && !settings.outputDir)
     return "请选择输出目录，不能使用任意图片的源目录。";
   if (settings.outputMode === "suffix" && !settings.suffix.trim())

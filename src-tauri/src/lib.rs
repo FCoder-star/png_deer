@@ -1,6 +1,5 @@
 mod queue;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use pngdeer_desktop_core::{scan_report, validate_settings, ImportReport, Settings};
 use queue::{Queue, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -162,32 +161,100 @@ fn start_queue(
     }
     let queue = state.queue.clone();
     let gate = state.image_gate.clone();
-    tauri::async_runtime::spawn_blocking(move || loop {
-        // Acquire the shared image-memory gate before claiming a queue item.
-        // A stop while waiting therefore leaves that item waiting, not processing.
-        // This mutex protects admission only; recovering poison cannot expose mutable image state.
-        let guard = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let work = {
-            let Ok(mut q) = queue.lock() else { break };
-            let task = q.next();
-            publish(&app, &mut q);
-            task
-        };
-        let Some((task, settings)) = work else { break };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pngdeer_desktop_core::process_with_overwrite(&task, &settings, confirm_overwrite)
-        }))
-        .unwrap_or_else(|_| Err("压缩核心遇到异常，该文件处理失败".into()));
-        drop(guard);
-        let Ok(mut q) = queue.lock() else { break };
-        q.finish(&task.id, result);
-        publish(&app, &mut q);
+    tauri::async_runtime::spawn_blocking(move || {
+        let slots = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let index = pngdeer_desktop_core::OutputIndex::default();
+        let mut system = sysinfo::System::new();
+        loop {
+            let guard = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            system.refresh_memory();
+            let batch = {
+                let Ok(mut q) = queue.lock() else { break };
+                let batch = q.claim(slots, system.available_memory());
+                if !q.running {
+                    publish(&app, &mut q);
+                    break;
+                }
+                if !batch.is_empty() {
+                    delta(&app, &mut q, batch.iter().map(|(i, _, _)| *i));
+                }
+                batch
+            };
+            if batch.is_empty() {
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            std::thread::scope(|scope| {
+                for (i, task, settings) in batch {
+                    let (index, queue, app) = (&index, &queue, &app);
+                    scope.spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            pngdeer_desktop_core::process_indexed(
+                                &task,
+                                &settings,
+                                confirm_overwrite,
+                                index,
+                            )
+                        }))
+                        .unwrap_or_else(|_| Err("压缩核心遇到异常，该文件处理失败".into()));
+                        if let Ok(mut q) = queue.lock() {
+                            q.finish_at(i, result);
+                            delta(app, &mut q, [i]);
+                        }
+                    });
+                }
+            });
+        }
     });
     Ok(())
 }
 
+fn delta(app: &tauri::AppHandle, q: &mut Queue, indices: impl IntoIterator<Item = usize>) {
+    q.revision += 1;
+    let changes: Vec<_> = indices.into_iter().map(|i| (i, &q.tasks[i])).collect();
+    let _ = app.emit("queue-delta", (q.revision, changes));
+}
+#[tauri::command]
+fn pause_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    let mut q = lock(&state)?;
+    if q.running && !q.stopping {
+        q.paused = !q.paused;
+        publish(&app, &mut q)
+    }
+    Ok(())
+}
+#[tauri::command]
+fn requeue(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<(), String> {
+    let mut q = lock(&state)?;
+    if q.running || q.scanning {
+        return Err("请等待队列空闲".into());
+    }
+    let t = q
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or("任务不存在")?;
+    if t.output_path.as_ref() == Some(&t.path) || t.status == "skipped" {
+        return Err("请重新导入原图".into());
+    }
+    t.status = "waiting".into();
+    t.error = None;
+    t.output_path = None;
+    t.output_bytes = None;
+    t.outcome = None;
+    t.elapsed_ms = None;
+    t.output_bit_depth = None;
+    q.frozen.remove(&id);
+    publish(&app, &mut q);
+    Ok(())
+}
 #[tauri::command]
 fn stop_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
     let mut q = lock(&state)?;
@@ -199,9 +266,13 @@ fn stop_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(
 }
 
 #[tauri::command]
-fn retry_failed(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+fn retry_failed(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    reason: Option<String>,
+) -> Result<(), String> {
     let mut q = lock(&state)?;
-    q.retry()?;
+    q.retry(reason.as_deref())?;
     publish(&app, &mut q);
     Ok(())
 }
@@ -213,6 +284,10 @@ fn remove_task(
     id: String,
 ) -> Result<(), String> {
     let mut q = lock(&state)?;
+    if q.running || q.scanning {
+        return Err("请等待队列空闲".into());
+    }
+    q.frozen.remove(&id);
     if q.tasks
         .iter()
         .any(|t| t.id == id && t.status == "processing")
@@ -227,7 +302,13 @@ fn remove_task(
 #[tauri::command]
 fn clear_completed(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
     let mut q = lock(&state)?;
+    if q.running || q.scanning {
+        return Err("请等待队列空闲".into());
+    }
     q.tasks.retain(|t| t.status != "completed");
+    let Queue { tasks, frozen, .. } = &mut *q;
+    let ids: std::collections::HashSet<_> = tasks.iter().map(|t| &t.id).collect();
+    frozen.retain(|id, _| ids.contains(id));
     publish(&app, &mut q);
     Ok(())
 }
@@ -256,17 +337,13 @@ fn task_path(state: &DesktopState, id: &str, output: bool) -> Result<String, Str
 }
 
 #[tauri::command]
+fn reveal_source(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    opener::reveal(task_path(&state, &id, false)?).map_err(|e| e.to_string())
+}
+#[tauri::command]
 fn reveal_output(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
     let path = task_path(&state, &id, true)?;
     opener::reveal(path).map_err(|e| format!("无法定位输出文件：{e}"))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PreviewPayload {
-    data_url: String,
-    width: u32,
-    height: u32,
 }
 
 #[tauri::command]
@@ -276,7 +353,7 @@ async fn preview_image(
     output: bool,
     full: Option<bool>,
     max_side: Option<u32>,
-) -> Result<PreviewPayload, String> {
+) -> Result<tauri::ipc::Response, String> {
     // Only task-owned paths can be read; previews are bounded and validated by the core.
     let task = lock(&state)?
         .tasks
@@ -302,13 +379,7 @@ async fn preview_image(
         if bytes.len() < 24 {
             return Err("预览数据无效".into());
         }
-        let width = u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| "预览尺寸无效")?);
-        let height = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| "预览尺寸无效")?);
-        Ok(PreviewPayload {
-            data_url: format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
-            width,
-            height,
-        })
+        Ok(tauri::ipc::Response::new(bytes))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -334,11 +405,14 @@ pub fn run() {
             cancel_scan,
             start_queue,
             check_output_directory,
+            pause_queue,
+            requeue,
             stop_queue,
             retry_failed,
             remove_task,
             clear_completed,
             save_settings,
+            reveal_source,
             reveal_output,
             preview_image
         ])

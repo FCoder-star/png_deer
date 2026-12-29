@@ -1,10 +1,12 @@
 export default function CompressionProgress({
   finished,
   total,
+  paused,
   stopping,
 }: {
   finished: number;
   total: number;
+  paused?: boolean;
   stopping: boolean;
 }) {
   const percent = total
@@ -20,7 +22,11 @@ export default function CompressionProgress({
       <div className="energy-content">
         <div className="energy-caption">
           <span>
-            {stopping ? "正在完成当前图片" : "正在压缩"}
+            {stopping
+              ? "正在完成已启动任务"
+              : paused
+                ? "已暂停派发"
+                : "正在压缩"}
             <b className="energy-dots" aria-hidden="true">
               ···
             </b>

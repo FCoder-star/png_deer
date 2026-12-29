@@ -31,61 +31,74 @@ export default function FormatSettings({
       </div>
       {format === "png" ? (
         <>
-          <div className="mode-selector">
-            <button
-              className={settings.target === null ? "active" : ""}
-              onClick={() => onChange({ ...settings, target: null })}
-            >
-              <Icon name="leaf" size={17} />
-              自动质量
-            </button>
-            <button
-              className={settings.target !== null ? "active" : ""}
-              onClick={() =>
+          <label className="extra-option">
+            PNG 策略
+            <select
+              value={settings.fineSearch ? "fine" : settings.speed}
+              onChange={(e) =>
                 onChange({
                   ...settings,
-                  target: targetText.trim() ? Number(targetText) : NaN,
+                  speed: e.target.value as Settings["speed"],
+                  target:
+                    e.target.value === "lossless" ? null : settings.target,
+                  fineSearch: false,
                 })
               }
             >
-              <Icon name="settings" size={17} />
-              指定目标
-            </button>
-          </div>
-          {settings.target !== null && (
-            <label className="input-label">
-              感知质量目标（非百分比）
-              <input
-                type="number"
-                min="0"
-                max="100"
-                step="1"
-                value={targetText}
-                onChange={(e) => {
-                  onTargetTextChange(e.target.value);
-                  onChange({
-                    ...settings,
-                    target: e.target.value.trim()
-                      ? Number(e.target.value)
-                      : NaN,
-                  });
-                }}
-              />
-            </label>
-          )}
-          <label className="toggle-row" title="原尺寸搜索，可能更小，但更耗时">
-            <span>
-              <strong>精细搜索（较慢）</strong>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={settings.fineSearch}
-              onChange={(e) =>
-                onChange({ ...settings, fineSearch: e.target.checked })
-              }
-            />
+              <option value="fast">极速</option>
+              <option value="smart">智能</option>
+              <option value="fine">精细</option>
+              <option value="lossless">无损</option>
+            </select>
           </label>
+          {settings.speed === "lossless" ? (
+            <small>保留像素，可能移除非色彩元数据。</small>
+          ) : (
+            <>
+              <div className="mode-selector">
+                <button
+                  className={settings.target === null ? "active" : ""}
+                  onClick={() => onChange({ ...settings, target: null })}
+                >
+                  <Icon name="leaf" size={17} />
+                  自动质量
+                </button>
+                <button
+                  className={settings.target !== null ? "active" : ""}
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      target: targetText.trim() ? Number(targetText) : NaN,
+                    })
+                  }
+                >
+                  <Icon name="settings" size={17} />
+                  指定目标
+                </button>
+              </div>
+              {settings.target !== null && (
+                <label className="input-label">
+                  感知质量目标（非百分比）
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={targetText}
+                    onChange={(e) => {
+                      onTargetTextChange(e.target.value);
+                      onChange({
+                        ...settings,
+                        target: e.target.value.trim()
+                          ? Number(e.target.value)
+                          : NaN,
+                      });
+                    }}
+                  />
+                </label>
+              )}
+            </>
+          )}
           <label
             className="check-row png-depth-option"
             title="转为 8 位可能损失颜色精度。"

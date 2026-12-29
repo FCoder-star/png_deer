@@ -1,0 +1,20 @@
+[package]
+name = "pngdeer-desktop-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+pngdeer = { path = "../../vendor/pngdeer" }
+serde = { version = "1", features = ["derive"] }
+crc32fast = "1"
+tempfile = "3"
+sha2 = "0.10"
+mozjpeg = { version = "0.10", default-features = false }
+webp = { version = "0.3", default-features = false }
+lcms2 = { version = "6", features = ["static"] }
+libwebp-sys = "0.9.6"
+mozjpeg-sys = { version = "2.2.3", default-features = false, features = ["unwinding"] }
+
+[dev-dependencies]
+png = "0.18"

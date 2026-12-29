@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Generate small deterministic PNG acceptance inputs using Python's standard library.
+
+Usage: python3 scripts/generate-fixtures.py --output artifacts/fixtures
+All artwork is procedurally generated here. No external image is downloaded.
+Malformed fixtures intentionally exercise rejection paths; never use them as artwork.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import zlib
+
+SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+
+def ihdr(width: int, height: int, depth: int = 8, color: int = 6) -> bytes:
+    return chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0))
+
+
+def png(width: int, height: int, pixel, depth: int = 8, color: int = 6, extra: bytes = b"") -> bytes:
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # No row filter: simple reproducible generated source.
+        for x in range(width):
+            values = pixel(x, y)
+            rows.extend(bytes(values) if depth == 8 else struct.pack(">" + "H" * len(values), *values))
+    return SIGNATURE + ihdr(width, height, depth, color) + extra + chunk(b"IDAT", zlib.compress(bytes(rows), 0)) + chunk(b"IEND", b"")
+
+
+def animated_png() -> bytes:
+    """A valid, two-frame, 8x8 APNG with an animated default image."""
+    width = height = 8
+    control = lambda seq: chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, width, height, 0, 0, 1, 10, 0, 0))
+    red = zlib.compress(b"".join(b"\x00" + bytes((240, 40, 40, 255)) * width for _ in range(height)), 0)
+    blue = zlib.compress(b"".join(b"\x00" + bytes((40, 40, 240, 255)) * width for _ in range(height)), 0)
+    return (SIGNATURE + ihdr(width, height) + chunk(b"acTL", struct.pack(">II", 2, 0))
+            + control(0) + chunk(b"IDAT", red) + control(1)
+            + chunk(b"fdAT", struct.pack(">I", 2) + blue) + chunk(b"IEND", b""))
+
+
+def build_fixtures() -> list[tuple[str, bytes, int | None, int | None, int | None, str]]:
+    opaque = png(128, 96, lambda x, y: ((x // 16) * 31, (y // 16) * 47, 95, 255))
+    transparent = png(128, 96, lambda x, y: (24, 122, 83, max(0, 255 - ((x - 64) ** 2 + (y - 48) ** 2) // 8)))
+    gradient = png(128, 96, lambda x, y: (x * 2, y * 2, (x + y) % 256, 255))
+    color_chunks = chunk(b"sRGB", b"\x00") + chunk(b"gAMA", struct.pack(">I", 45455))
+    return [
+        ("opaque.png", opaque, 128, 96, 8, "compress"),
+        ("transparent.png", transparent, 128, 96, 8, "compress; inspect alpha on light and dark backgrounds"),
+        ("gradient.png", gradient, 128, 96, 8, "compress; inspect banding"),
+        ("中文 空格 🦌.PNG", opaque, 128, 96, 8, "compress; preserve unicode file names"),
+        ("nested/opaque.png", opaque, 128, 96, 8, "compress; preserve relative structure if enabled"),
+        ("tiny.png", png(1, 1, lambda x, y: (25, 130, 80, 255)), 1, 1, 8, "compress or original; do not crash"),
+        ("grayscale.png", png(64, 32, lambda x, y: (x * 4,), color=0), 64, 32, 8, "compress"),
+        ("color-space.png", png(64, 32, lambda x, y: (x * 4, y * 8, 50, 255), extra=color_chunks), 64, 32, 8, "compress; retain sRGB/gAMA"),
+        ("sixteen-bit.png", png(32, 24, lambda x, y: (x * 2000, y * 2500, 32000, 65535), depth=16), 32, 24, 16, "skip unless allow16Bit explicitly enabled"),
+        ("animated.png", animated_png(), 8, 8, 8, "skip APNG; do not silently flatten"),
+        ("truncated.png", opaque[:45], 128, 96, 8, "reject truncated PNG"),
+        ("invalid-crc.png", opaque[:29] + bytes((opaque[29] ^ 1,)) + opaque[30:], 128, 96, 8, "reject invalid IHDR CRC"),
+        ("huge-header.png", SIGNATURE + ihdr(1_000_000, 1_000_000) + chunk(b"IEND", b""), 1_000_000, 1_000_000, 8, "reject oversized dimensions before decode/allocation"),
+        ("not-a-png.png", b"This is not a PNG.\n", None, None, None, "reject signature"),
+        ("empty.png", b"", None, None, None, "reject empty input"),
+    ]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path("artifacts/fixtures"))
+    args = parser.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for name, data, width, height, depth, expected in build_fixtures():
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.read_bytes() != data:
+            raise SystemExit(f"Refusing to replace a modified fixture: {path}")
+        path.write_bytes(data)
+        rows.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                     "width": width, "height": height, "bitDepth": depth, "expected": expected})
+    manifest = {"schemaVersion": 1, "source": "Procedurally generated by scripts/generate-fixtures.py; no third-party artwork", "fixtures": rows}
+    (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Generated {len(rows)} fixtures and manifest: {output}")
+
+
+if __name__ == "__main__":
+    main()

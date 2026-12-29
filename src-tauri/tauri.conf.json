@@ -1,0 +1,68 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PNGDeer Desktop",
+  "version": "0.1.0",
+  "identifier": "local.pngdeer.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PNGDeer Desktop",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 920,
+        "minHeight": 640,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "nsis"
+    ],
+    "shortDescription": "本地 PNG、JPEG 与 WebP 批量压缩工具",
+    "category": "GraphicsAndDesign",
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../vendor/pngdeer/LICENSE": "licenses/pngdeer-MIT.txt",
+      "../vendor/pngdeer/vendor/fast-ssim2/LICENSE": "licenses/fast-ssim2-BSD.txt",
+      "../docs/licensing.md": "licenses/NOTICES.md",
+      "../licenses/mozjpeg-0.10.13-LICENSE.txt": "licenses/mozjpeg-0.10.13-LICENSE.txt",
+      "../licenses/mozjpeg-sys-2.2.3-LICENSE.txt": "licenses/mozjpeg-sys-2.2.3-LICENSE.txt",
+      "../licenses/webp-0.3.1-LICENSE-APACHE.txt": "licenses/webp-0.3.1-LICENSE-APACHE.txt",
+      "../licenses/webp-0.3.1-LICENSE-MIT.txt": "licenses/webp-0.3.1-LICENSE-MIT.txt",
+      "../licenses/libwebp-sys-0.9.6-COPYING.txt": "licenses/libwebp-sys-0.9.6-COPYING.txt",
+      "../licenses/libwebp-sys-0.9.6-PATENTS.txt": "licenses/libwebp-sys-0.9.6-PATENTS.txt",
+      "../licenses/libwebp-sys-0.9.6-AUTHORS.txt": "licenses/libwebp-sys-0.9.6-AUTHORS.txt",
+      "../licenses/lcms2-6.2.0-LICENSE.txt": "licenses/lcms2-6.2.0-LICENSE.txt",
+      "../licenses/lcms2-sys-4.0.7-LICENSE.txt": "licenses/lcms2-sys-4.0.7-LICENSE.txt"
+    }
+  }
+}

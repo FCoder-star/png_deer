@@ -1,0 +1,9 @@
+[workspace]
+members = ["src-tauri", "crates/pngdeer-desktop-core"]
+exclude = ["vendor/pngdeer"]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+

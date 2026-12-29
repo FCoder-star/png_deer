@@ -1,0 +1,17 @@
+# Vendored PNGDeer core
+
+Repository: https://github.com/heydeer/pngdeer
+Commit: 43625e3d46ba25b6e1633d8c4b0552a037b91d86
+Retrieved: 2026-10-28
+License: MIT (see LICENSE)
+
+Only the Rust core, README, license, and patched fast-ssim2 are included. Benchmark images, web app, tools and WebP C library are excluded.
+
+Local integration changes:
+- Cargo workspace/profile declarations removed (desktop workspace owns configuration).
+- fast-ssim2 dependency redirected to the vendored patched crate.
+- Automatic binaries disabled; desktop uses the library only.
+- Check-cfg recognizes disabled upstream WebP helper guards; no WebP feature is enabled.
+- WebP feature/dependency and its two lib.rs module/export declarations removed; this product supports PNG only. PNG algorithm source is unchanged.
+
+See vendor/fast-ssim2/PATCHES.md for upstream dependency patches.

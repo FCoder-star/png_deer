@@ -1,0 +1,19 @@
+node_modules/
+dist/
+target/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+src-tauri/gen/
+artifacts/
+test-results/
+playwright-report/
+__pycache__/
+*.pyc
+# Local network mirror override; CI resolves against official registries.
+.cargo/config.toml
+
+
+.venv-validation/

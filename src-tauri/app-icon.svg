@@ -1,17 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="violet" x2=".3" y2="1">
-      <stop stop-color="#927cf3"/>
-      <stop offset="1" stop-color="#523dbb"/>
+    <linearGradient id="frame" x2=".25" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#e8e6ff"/>
     </linearGradient>
+    <linearGradient id="sky" x2=".2" y2="1">
+      <stop stop-color="#9480ff"/><stop offset=".5" stop-color="#ffacb6"/><stop offset=".76" stop-color="#ffda9e"/>
+    </linearGradient>
+    <linearGradient id="peak" x2=".9" y2=".5">
+      <stop stop-color="#6653d9"/><stop offset="1" stop-color="#392c97"/>
+    </linearGradient>
+    <clipPath id="photo"><rect x="90" y="90" width="844" height="844" rx="195"/></clipPath>
   </defs>
-  <rect x="26" y="26" width="972" height="972" rx="236" fill="url(#violet)"/>
-  <path fill="none" stroke="#ffe0b9" stroke-width="62" stroke-linecap="round"
-    d="M411 394Q306 334 342 172M323 297Q218 288 205 211M613 394Q718 334 682 172M701 297Q806 288 819 211"/>
-  <path fill="#fff" d="M512 333Q630 333 706 410Q782 367 880 371Q890 513 778 552C796 719 641 861 512 861S228 719 246 552Q134 513 144 371Q242 367 318 410Q394 333 512 333Z"/>
-  <g fill="#413281">
-    <circle cx="382" cy="592" r="38"/>
-    <circle cx="642" cy="592" r="38"/>
-    <path d="M454 689C454 651 570 651 570 689C570 715 531 744 512 744S454 715 454 689Z"/>
+  <rect x="23" y="23" width="978" height="978" rx="254" fill="url(#frame)" stroke="#dcd9f9" stroke-width="9"/>
+  <g clip-path="url(#photo)">
+    <path fill="url(#sky)" d="M90 90H934V934H90Z"/>
+    <circle cx="349" cy="338" r="113" fill="#fff5ca"/>
+    <path fill="#9480e9" d="M90 707 328 493Q365 459 402 492L775 810V934H90Z"/>
+    <path fill="url(#peak)" d="M90 872 665 483Q705 456 744 485L934 626V934H90Z"/>
+    <path fill="none" stroke="white" stroke-width="57" stroke-linecap="round" stroke-linejoin="round" d="M815 213 645 383M645 252V383H776M223 790 363 650M363 766V650H247"/>
   </g>
 </svg>

@@ -1,3 +1,4 @@
+import Landscape from "./Landscape";
 import VirtualRows from "./VirtualRows";
 import { useQueueUpdates } from "./useQueueUpdates";
 import BatchStats from "./BatchStats";
@@ -457,11 +458,24 @@ export default function App() {
                 );
             }}
           >
-            <div className="drop-illustration">
+            {!snapshot.tasks.length && <Landscape />}
+            <div className="drop-illustration" aria-hidden="true">
               <div className="file-card back" />
               <div className="file-card front">
-                <Icon name="image" size={33} />
-                <span>IMG</span>
+                <svg viewBox="0 0 58 48" width="58" height="48">
+                  <rect width="58" height="48" fill="#b7e8eb" />
+                  <circle cx="41" cy="13" r="7" fill="#ffecad" />
+                  <path fill="#63b9ab" d="M0 32L19 12 44 39H0Z" />
+                  <path
+                    fill="white"
+                    d="M12 19L19 12 26 20 20 18 17 21 16 18Z"
+                  />
+                  <path
+                    fill="#238e80"
+                    d="M0 43L17 32 24 35 44 23 58 32V48H0Z"
+                  />
+                  <path fill="#154f50" d="M0 33Q14 35 38 48H0Z" />
+                </svg>
               </div>
               <div className="plus-bubble">
                 <Icon name="plus" size={17} />
@@ -480,7 +494,7 @@ export default function App() {
               <p>
                 {snapshot.running
                   ? "当前批次完成后可继续添加"
-                  : "支持多张图片或整个文件夹，覆盖原图前需确认"}
+                  : "支持批量添加图片或整个文件夹"}
               </p>
             </div>
             <div className="drop-buttons">
@@ -613,16 +627,11 @@ export default function App() {
                 <i />
                 <i />
               </div>
-              <span>还没有图片，添加后会显示在这里</span>
+              <span>添加图片后，可在这里查看压缩进度</span>
             </div>
           )}
         </section>
         <aside className="settings-panel">
-          <Recovery
-            tasks={snapshot.tasks}
-            locked={locked}
-            restore={importPaths}
-          />
           <div className="settings-title">
             <div>
               <Icon name="settings" />
@@ -775,6 +784,11 @@ export default function App() {
                 />
                 包含子文件夹
               </label>
+              <Recovery
+                tasks={snapshot.tasks}
+                locked={locked}
+                restore={importPaths}
+              />
             </section>
           </div>
           <button className="button save-settings" onClick={() => void save()}>

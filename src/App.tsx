@@ -376,7 +376,9 @@ export default function App() {
             />
           </span>
           <span>
-            PNG<span className="brand-light">Deer</span>
+            <span className="wordmark">
+              PNG<span className="brand-light">Deer</span>
+            </span>
             <small>让图片轻一点</small>
           </span>
         </a>

@@ -51,6 +51,7 @@
       "icons/icon.ico"
     ],
     "resources": {
+      "../licenses/Nunito-OFL.txt": "licenses/Nunito-OFL.txt",
       "../vendor/pngdeer/LICENSE": "licenses/pngdeer-MIT.txt",
       "../vendor/pngdeer/vendor/fast-ssim2/LICENSE": "licenses/fast-ssim2-BSD.txt",
       "../docs/licensing.md": "licenses/NOTICES.md",

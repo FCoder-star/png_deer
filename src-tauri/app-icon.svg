@@ -1,13 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <rect x="48" y="48" width="928" height="928" rx="216" fill="#5142AE"/>
-  <!-- Antlers make the image mark recognizably PNGDeer at Dock sizes. -->
-  <g fill="none" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M400 338 336 265V183M336 265 263 229V185"/>
-    <path d="m624 338 64-73v-82m0 82 73-36v-44"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="violet" x2=".3" y2="1">
+      <stop stop-color="#927cf3"/>
+      <stop offset="1" stop-color="#523dbb"/>
+    </linearGradient>
+  </defs>
+  <rect x="26" y="26" width="972" height="972" rx="236" fill="url(#violet)"/>
+  <path fill="none" stroke="#ffe0b9" stroke-width="62" stroke-linecap="round"
+    d="M411 394Q306 334 342 172M323 297Q218 288 205 211M613 394Q718 334 682 172M701 297Q806 288 819 211"/>
+  <path fill="#fff" d="M512 333Q630 333 706 410Q782 367 880 371Q890 513 778 552C796 719 641 861 512 861S228 719 246 552Q134 513 144 371Q242 367 318 410Q394 333 512 333Z"/>
+  <g fill="#413281">
+    <circle cx="382" cy="592" r="38"/>
+    <circle cx="642" cy="592" r="38"/>
+    <path d="M454 689C454 651 570 651 570 689C570 715 531 744 512 744S454 715 454 689Z"/>
   </g>
-  <rect x="224" y="330" width="576" height="446" rx="85" fill="#FFFFFF"/>
-  <rect x="264" y="370" width="496" height="366" rx="48" fill="#8472DE"/>
-  <circle cx="638" cy="462" r="37" fill="#FFD295"/>
-  <path d="m284 650 130-151c10-12 26-12 36 0l93 111 62-68c9-10 24-10 33 0l102 111v43H284Z" fill="#FFFFFF"/>
-  <path d="m460 793 52 46 52-46" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

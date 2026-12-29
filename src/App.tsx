@@ -463,18 +463,18 @@ export default function App() {
               <div className="file-card back" />
               <div className="file-card front">
                 <svg viewBox="0 0 58 48" width="58" height="48">
-                  <rect width="58" height="48" fill="#b7e8eb" />
-                  <circle cx="41" cy="13" r="7" fill="#ffecad" />
-                  <path fill="#63b9ab" d="M0 32L19 12 44 39H0Z" />
+                  <rect width="58" height="48" fill="#ffcdbb" />
+                  <circle cx="41" cy="13" r="7" fill="#fff4b8" />
+                  <path fill="#b198dd" d="M0 32L19 12 44 39H0Z" />
                   <path
                     fill="white"
                     d="M12 19L19 12 26 20 20 18 17 21 16 18Z"
                   />
                   <path
-                    fill="#238e80"
+                    fill="#7565c8"
                     d="M0 43L17 32 24 35 44 23 58 32V48H0Z"
                   />
-                  <path fill="#154f50" d="M0 33Q14 35 38 48H0Z" />
+                  <path fill="#393b81" d="M0 33Q14 35 38 48H0Z" />
                 </svg>
               </div>
               <div className="plus-bubble">

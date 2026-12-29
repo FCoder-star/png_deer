@@ -23,13 +23,13 @@ export default memo(function Landscape() {
       <svg viewBox="0 0 900 340" preserveAspectRatio="none">
         <defs>
           <linearGradient id="lake" x2="0" y2="1">
-            <stop stopColor="#fcfff6" />
-            <stop offset="1" stopColor="#a3dfd3" />
+            <stop stopColor="#ffe3cc" />
+            <stop offset="1" stopColor="#b0afe5" />
           </linearGradient>
           <linearGradient id="haze">
             <stop stopColor="#fff" stopOpacity="0" />
-            <stop offset=".36" stopColor="#f9fff8" stopOpacity=".97" />
-            <stop offset=".64" stopColor="#f9fff8" stopOpacity=".97" />
+            <stop offset=".36" stopColor="#fff3ef" stopOpacity=".97" />
+            <stop offset=".64" stopColor="#fff3ef" stopOpacity=".97" />
             <stop offset="1" stopColor="#fff" stopOpacity="0" />
           </linearGradient>
           <path
@@ -38,29 +38,29 @@ export default memo(function Landscape() {
           />
         </defs>
         <path
-          fill="#c6e7df"
+          fill="#f5c6c9"
           d="M0 131L56 111 84 117 127 91 167 116 185 115 278 169 352 154 506 182 621 155 706 115 728 121 780 88 823 106 900 58V293H0Z"
         />
         <path
-          fill="#a6dacf"
+          fill="#d6b3d8"
           d="M0 95L87 159 113 148 197 180 252 171 427 218 658 183 712 151 735 157 814 128 845 132 900 105V286H0Z"
         />
         <path
-          fill="#82c9bb"
+          fill="#a49ace"
           d="M0 146Q47 145 117 190T287 223L489 255 719 213Q826 163 900 168V285H0Z"
         />
         <path fill="url(#lake)" d="M0 241H900V340H0Z" />
-        <g fill="#599f95">
+        <g fill="#7775ae">
           <Grove count={38} scale={0.6} />
           <g transform="translate(900 -12) scale(-1 1)">
             <Grove count={41} scale={0.8} />
           </g>
         </g>
         <path
-          fill="#599f95"
+          fill="#7775ae"
           d="M0 213Q129 242 210 247L308 268 0 284ZM900 202L732 244 610 264 900 273Z"
         />
-        <g fill="#26796f">
+        <g fill="#414780">
           <use href="#fir" transform="translate(17 276) scale(1.57)" />
           <use href="#fir" transform="translate(60 294) scale(1.29)" />
           <use href="#fir" transform="translate(88 294) scale(.87)" />
@@ -80,7 +80,7 @@ export default memo(function Landscape() {
         />
         <path
           fill="none"
-          stroke="#488980"
+          stroke="#705a99"
           strokeWidth="1.8"
           strokeLinecap="round"
           d="M174 62q7 0 11 5 4-8 13-9m10 24q5 0 8 4 3-6 9-6m-75 4q4 0 7 3 2-5 7-6"

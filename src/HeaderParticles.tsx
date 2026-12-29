@@ -99,9 +99,9 @@ export default function HeaderParticles() {
           particle.y,
           haloRadius,
         );
-        halo.addColorStop(0, "rgba(13, 148, 136, 0.55)");
-        halo.addColorStop(0.35, "rgba(13, 148, 136, 0.22)");
-        halo.addColorStop(1, "rgba(13, 148, 136, 0)");
+        halo.addColorStop(0, "rgba(105, 86, 207, 0.55)");
+        halo.addColorStop(0.35, "rgba(105, 86, 207, 0.22)");
+        halo.addColorStop(1, "rgba(105, 86, 207, 0)");
         context!.fillStyle = halo;
         context!.fillRect(
           particle.x - haloRadius,
@@ -112,7 +112,7 @@ export default function HeaderParticles() {
         context!.save();
         context!.translate(particle.x, particle.y);
         context!.rotate(particle.angle);
-        context!.strokeStyle = "#0d9488";
+        context!.strokeStyle = "#6956cf";
         context!.lineWidth = 0.85;
         context!.lineCap = "round";
         context!.lineJoin = "round";

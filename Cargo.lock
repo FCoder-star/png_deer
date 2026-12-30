@@ -2790,6 +2790,8 @@ dependencies = [
  "crc32fast",
  "lcms2",
  "libwebp-sys",
+ "memchr",
+ "miniz_oxide 0.9.1",
  "mozjpeg",
  "mozjpeg-sys",
  "png",

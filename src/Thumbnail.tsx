@@ -4,12 +4,32 @@ import Icon from "./Icon";
 import { previewData } from "./previewData";
 import type { Task } from "./types";
 
-// Queue small previews one at a time, dropping work when rows leave the viewport.
-let pending = Promise.resolve();
+// Bound concurrent thumbnail requests to match backend preview concurrency, dropping offscreen work.
+const MAX_THUMB_CONCURRENCY = 2;
+let activeThumbs = 0;
+const thumbQueue: Array<() => Promise<void>> = [];
+
+function scheduleThumb(job: () => Promise<void>) {
+  thumbQueue.push(job);
+  drainThumbs();
+}
+
+function drainThumbs() {
+  while (activeThumbs < MAX_THUMB_CONCURRENCY && thumbQueue.length > 0) {
+    const next = thumbQueue.shift()!;
+    activeThumbs += 1;
+    void next().finally(() => {
+      activeThumbs -= 1;
+      drainThumbs();
+    });
+  }
+}
+
 export default function Thumbnail({ task }: { task: Task }) {
   const element = useRef<HTMLSpanElement>(null);
   const [source, setSource] = useState("");
   const [failed, setFailed] = useState(false);
+  const replacedSource = task.path === task.outputPath;
   useEffect(() => {
     if (!isTauri() || !task.width || !element.current) return;
     let active = true,
@@ -23,22 +43,20 @@ export default function Thumbnail({ task }: { task: Task }) {
       visible = entry.isIntersecting;
       if (!visible || queued || loaded) return;
       queued = true;
-      pending = pending.then(async () => {
+      scheduleThumb(async () => {
         queued = false;
         if (!active || !visible) return;
         try {
+          const cacheKey = replacedSource
+            ? JSON.stringify(["thumb", task.id, "out", task.outputPath, task.outputBytes])
+            : JSON.stringify(["thumb", task.id, "src", task.fingerprint]);
           const data = await previewData(
             {
               id: task.id,
-              output: task.path === task.outputPath,
+              output: replacedSource,
               maxSide: 96,
             },
-            JSON.stringify([
-              task.id,
-              task.fingerprint,
-              task.outputPath,
-              task.elapsedMs,
-            ]),
+            cacheKey,
           );
           if (!active) {
             URL.revokeObjectURL(data.dataUrl);
@@ -64,7 +82,7 @@ export default function Thumbnail({ task }: { task: Task }) {
       URL.revokeObjectURL(url);
       observer.disconnect();
     };
-  }, [task.id, task.width, task.fingerprint, task.outputPath === task.path]);
+  }, [task.id, task.width, task.fingerprint, replacedSource, replacedSource ? task.outputBytes : null]);
   return (
     <span
       ref={element}

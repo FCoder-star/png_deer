@@ -192,6 +192,7 @@ struct Header {
     width: u32,
     height: u32,
     depth: u8,
+    has_alpha: bool,
     animated: bool,
 }
 fn inspect(data: &[u8]) -> Result<Header, String> {
@@ -203,6 +204,7 @@ fn inspect(data: &[u8]) -> Result<Header, String> {
     let mut idat = false;
     let mut ended = false;
     let mut animated = false;
+    let mut has_alpha = false;
     while cursor < data.len() {
         let head = data
             .get(cursor..cursor.checked_add(8).ok_or("PNG 长度溢出")?)
@@ -242,13 +244,16 @@ fn inspect(data: &[u8]) -> Result<Header, String> {
                 if !valid || body[10] != 0 || body[11] != 0 || body[12] > 1 {
                     return Err("PNG 编码参数无效".into());
                 }
+                has_alpha = matches!(body[9], 4 | 6);
                 header = Some(Header {
                     width,
                     height,
                     depth,
+                    has_alpha,
                     animated: false,
                 });
             }
+            b"tRNS" => has_alpha = true,
             b"acTL" | b"fcTL" | b"fdAT" => animated = true,
             b"IDAT" => idat = true,
             b"IEND" => {
@@ -266,22 +271,13 @@ fn inspect(data: &[u8]) -> Result<Header, String> {
         return Err("PNG 缺少 IDAT 或 IEND".into());
     }
     let mut h = header.ok_or("PNG 缺少 IHDR")?;
+    h.has_alpha = has_alpha;
     h.animated = animated;
     Ok(h)
 }
 fn inspect_image(data: &[u8]) -> Result<formats::FormatInfo, String> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let h = inspect(data)?;
-        // PNG alpha can be carried by the color type or a tRNS chunk.
-        let mut cursor = 8;
-        let mut alpha = matches!(data[25], 4 | 6);
-        while cursor + 12 <= data.len() {
-            let len = u32::from_be_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
-            if &data[cursor + 4..cursor + 8] == b"tRNS" {
-                alpha = true;
-            }
-            cursor += len + 12;
-        }
         Ok(formats::FormatInfo {
             format: "png",
             width: h.width,
@@ -289,7 +285,7 @@ fn inspect_image(data: &[u8]) -> Result<formats::FormatInfo, String> {
             display_width: h.width,
             display_height: h.height,
             bit_depth: h.depth,
-            has_alpha: alpha,
+            has_alpha: h.has_alpha,
             animated: h.animated,
             webp_encoding: None,
             orientation: 1,
@@ -726,15 +722,14 @@ fn write_indexed(
             || metadata.file_type().is_symlink()
             || metadata.len() != task.bytes
             || stamp(&metadata) != task.modified_ms
-            || format!("{:x}", Sha256::digest(read_limited(source)?)) != task.fingerprint
         {
             return Err("写入前源文件已变化，请重新导入".into());
         }
+        let original = read_limited(source)?;
+        if format!("{:x}", Sha256::digest(&original)) != task.fingerprint {
+            return Err("写入前源文件已变化，请重新导入".into());
+        }
         if s.backup {
-            let original = read_limited(source)?;
-            if format!("{:x}", Sha256::digest(&original)) != task.fingerprint {
-                return Err("备份前原图已变化".into());
-            }
             let mut copy = tempfile::Builder::new()
                 .prefix("pngdeer-")
                 .suffix(".bak")
@@ -755,6 +750,8 @@ fn write_indexed(
             {
                 return Err("备份时原图已变化".into());
             }
+        } else {
+            drop(original);
         }
         temp.as_file()
             .set_permissions(metadata.permissions())
@@ -863,7 +860,13 @@ pub fn process_indexed(
     if task.fingerprint.is_empty() || format!("{:x}", Sha256::digest(&data)) != task.fingerprint {
         return Err("源文件内容已变化，请重新导入".into());
     }
-    let header = inspect_image(&data)?;
+    let (header, parsed_raster) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        (inspect_image(&data)?, None)
+    } else {
+        let parsed = formats::parse_image(&data)?;
+        let info = parsed.info.clone();
+        (info, Some(parsed))
+    };
     if task.format.as_deref() != Some(header.format) {
         return Err("源格式已变化，请重新导入".into());
     }
@@ -920,9 +923,11 @@ pub fn process_indexed(
         .to_string()
     };
     let mut best = None;
+    let mut best_webp_lossless = false;
     let mut outcome = "original".to_string();
     let mut applied = None;
     let mut attempted = None;
+    let mut source_png_decoded = false;
     let lossless = png && s.speed == "lossless";
     if s.size_kb.is_some() && data.len() <= limit {
         label = "已达上限要求".into()
@@ -932,6 +937,7 @@ pub fn process_indexed(
         // Reuse the same original pixels for every size attempt. Never
         // recompress an earlier lossy candidate.
         let bitmap = if png && !lossless {
+            source_png_decoded = true;
             Some(pngdeer::codec::decode(&data).map_err(|e| format!("解码失败：{e}"))?)
         } else {
             None
@@ -943,15 +949,20 @@ pub fn process_indexed(
                 && s.size_kb.is_none()
                 && bitmap.as_ref().is_some_and(|image| {
                     let mut colors = HashSet::with_capacity(257);
-                    image.pixels.iter().all(|pixel| {
-                        colors.insert(*pixel);
+                    let mut last = None;
+                    image.pixels.iter().all(|&pixel| {
+                        if last == Some(pixel) {
+                            return true;
+                        }
+                        last = Some(pixel);
+                        colors.insert(pixel);
                         colors.len() <= 256
                     })
                 }));
         if lossless && !matches!(s.mode, Mode::Lossless) && s.speed != "lossless" {
             label = "少色无损".into()
         } else if let Some(image) = bitmap.as_ref().filter(|_| s.mode == Mode::Smart) {
-            label = strategy::png(s, image).into();
+            label = strategy::png_with_alpha(s, image, header.has_alpha).into();
         }
         let lossless = lossless || (png && s.speed == "lossless");
         let mut png_target = s.target;
@@ -968,6 +979,7 @@ pub fn process_indexed(
                 }
             }
             let mut attempt = label.clone();
+            let mut step_webp_lossless = false;
             let (candidate, kind) = if lossless {
                 use pngdeer::codec;
                 (
@@ -1008,20 +1020,20 @@ pub fn process_indexed(
                 } else if label == "WebP" {
                     attempt = format!("WebP Q{}", quality(s.webp.quality))
                 }
-                (
-                    formats::encode_decoded(
-                        &data,
-                        header.format,
-                        quality(s.jpeg.quality),
-                        &s.webp.mode,
-                        quality(s.webp.quality),
-                        raster.as_deref().ok_or("缺少解码像素")?,
-                    )?,
-                    "compressed",
-                )
+                let parsed = parsed_raster.as_ref().ok_or("缺少图像头信息")?;
+                let (encoded, is_lossless) = formats::encode_candidate(
+                    parsed,
+                    quality(s.jpeg.quality),
+                    &s.webp.mode,
+                    quality(s.webp.quality),
+                    raster.as_deref().ok_or("缺少解码像素")?,
+                )?;
+                step_webp_lossless = is_lossless;
+                (encoded, "compressed")
             };
             if candidate.len() < best.as_ref().map_or(data.len(), Vec::len) {
                 best = Some(candidate);
+                best_webp_lossless = step_webp_lossless;
                 outcome = kind.into();
                 applied = Some(attempt.clone());
             }
@@ -1037,25 +1049,45 @@ pub fn process_indexed(
             }
         }
     }
-    drop(raster);
     let output_bytes = best.as_deref().unwrap_or(&data);
     if output_bytes.len() > limit {
         return Err("未达到目标大小，请调高体积上限或调整质量".into());
     }
-    let output_header = inspect_image(&output_bytes)?;
+    let output_header = if let Some(out) = best.as_deref() {
+        if let Some(parsed) = parsed_raster.as_ref() {
+            formats::verify_encoded(
+                parsed,
+                out,
+                raster.as_deref().ok_or("缺少解码像素")?,
+                best_webp_lossless,
+            )?
+        } else {
+            let oh = inspect_image(out)?;
+            let decoded =
+                pngdeer::codec::decode(out).map_err(|e| format!("输出验证失败：{e}"))?;
+            if decoded.width != header.width as usize || decoded.height != header.height as usize {
+                return Err("输出尺寸与原图不一致".into());
+            }
+            oh
+        }
+    } else {
+        // Output falls back to the already-validated source bytes.
+        if png && !source_png_decoded {
+            let decoded =
+                pngdeer::codec::decode(output_bytes).map_err(|e| format!("输出验证失败：{e}"))?;
+            if decoded.width != header.width as usize || decoded.height != header.height as usize {
+                return Err("输出尺寸与原图不一致".into());
+            }
+        }
+        header.clone()
+    };
+    drop(raster);
     if output_header.format != header.format
         || (output_header.width, output_header.height) != (header.width, header.height)
         || (output_header.display_width, output_header.display_height)
             != (header.display_width, header.display_height)
     {
         return Err("输出格式或尺寸与原图不一致".into());
-    }
-    if header.format == "png" {
-        let decoded =
-            pngdeer::codec::decode(&output_bytes).map_err(|e| format!("输出验证失败：{e}"))?;
-        if decoded.width != header.width as usize || decoded.height != header.height as usize {
-            return Err("输出尺寸与原图不一致".into());
-        }
     }
     let output = if outcome == "original" && replaces_source(task, s)? {
         path.to_path_buf()
@@ -1072,6 +1104,40 @@ pub fn process_indexed(
     done.outcome = Some(outcome);
     done.elapsed_ms = Some(start.elapsed().as_millis() as u64);
     Ok(done)
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Single-pass fast PNG encoder for local IPC previews (level-1 zlib, no multi-filter search).
+pub(crate) fn encode_preview_png(pixels: &[[u8; 4]], w: u32, h: u32, tag_srgb: bool) -> Vec<u8> {
+    let row_bytes = w as usize * 4;
+    let mut raw = Vec::with_capacity(h as usize * (row_bytes + 1));
+    for row in pixels.chunks_exact(w as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row.as_flattened());
+    }
+    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+    drop(raw);
+    let mut png = Vec::with_capacity(33 + if tag_srgb { 13 } else { 0 } + 12 + idat.len() + 12);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8..].copy_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    if tag_srgb {
+        push_png_chunk(&mut png, b"sRGB", &[0]);
+    }
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 /// Preview bytes are always PNG. Full-size reads remain bounded by MAX_PIXELS/MAX_INPUT_BYTES.
@@ -1105,14 +1171,14 @@ fn render_preview(data: &[u8], max_side: Option<u32>) -> Result<Vec<u8>, String>
     if max_side.is_some_and(|n| !(1..=2048).contains(&n)) {
         return Err("预览边长须为 1–2048".into());
     }
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(formats::preview(data, max_side)?.0);
+    }
     let header = inspect_image(data)?;
     if header.animated {
         return Err("不预览动画图片".into());
     }
-    if header.format != "png" {
-        return Ok(formats::preview(data, max_side)?.0);
-    }
-    if max_side.is_none() {
+    if max_side.is_none_or(|side| header.width.max(header.height) <= side) {
         return Ok(data.to_vec());
     }
     let bitmap = pngdeer::codec::decode(data).map_err(|e| format!("预览解码失败：{e}"))?;
@@ -1121,12 +1187,13 @@ fn render_preview(data: &[u8], max_side: Option<u32>) -> Result<Vec<u8>, String>
     let h = ((bitmap.height as f64 * scale).round() as usize).max(1);
     let mut pixels = Vec::with_capacity(w * h);
     for y in 0..h {
+        let src_row = (y * bitmap.height / h) * bitmap.width;
         for x in 0..w {
-            pixels
-                .push(bitmap.pixels[(y * bitmap.height / h) * bitmap.width + x * bitmap.width / w]);
+            let p = bitmap.pixels[src_row + x * bitmap.width / w];
+            pixels.push([p.r, p.g, p.b, p.a]);
         }
     }
-    Ok(pngdeer::codec::encode_rgba(&pixels, w, h))
+    Ok(encode_preview_png(&pixels, w as u32, h as u32, false))
 }
 
 #[cfg(test)]

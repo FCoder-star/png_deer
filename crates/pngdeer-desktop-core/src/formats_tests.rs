@@ -229,3 +229,72 @@ fn malformed_icc_is_rejected_and_preview_tagged_srgb() {
         u32::from_be_bytes(preview[42..46].try_into().unwrap())
     );
 }
+
+#[test]
+fn icc_inplace_preview_preserves_alpha_and_decoder_scaling_matches_dimensions() {
+    // 128x64 WebP with varying alpha + ICC + orientation 6
+    let src_pixels: Vec<[u8; 4]> = (0..128 * 64)
+        .map(|n| {
+            [
+                ((n * 11) % 256) as u8,
+                ((n * 7) % 256) as u8,
+                ((n * 3) % 256) as u8,
+                (n % 256) as u8,
+            ]
+        })
+        .collect();
+    let mut cfg = webp::WebPConfig::new().unwrap();
+    cfg.lossless = 1;
+    cfg.exact = 1;
+    cfg.alpha_quality = 100;
+    let raw_webp = webp::Encoder::from_rgba(src_pixels.as_flattened(), 128, 64)
+        .encode_advanced(&cfg)
+        .unwrap()
+        .to_vec();
+    let icc = lcms2::Profile::new_srgb().icc().unwrap();
+    let webp_icc = webp_mux(
+        &raw_webp,
+        &Metadata {
+            orientation: 1,
+            webp: vec![(*b"ICCP", icc.clone())],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (full_png, fw, fh) = preview(&webp_icc, None).unwrap();
+    assert_eq!((fw, fh), (128, 64));
+    let decoded_full = pngdeer::codec::decode(&full_png).unwrap();
+    assert_eq!(
+        decoded_full.pixels.iter().map(|p| p.a).collect::<Vec<_>>(),
+        src_pixels.iter().map(|p| p[3]).collect::<Vec<_>>()
+    );
+
+    // Oriented scaled WebP thumbnail
+    let webp_rot = webp_mux(
+        &raw_webp,
+        &Metadata {
+            orientation: 6,
+            webp: vec![(*b"ICCP", icc), (*b"EXIF", exif(6))],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (thumb_webp, tw, th) = preview(&webp_rot, Some(32)).unwrap();
+    assert_eq!((tw, th), (16, 32));
+    let dec_tw = pngdeer::codec::decode(&thumb_webp).unwrap();
+    assert_eq!((dec_tw.width, dec_tw.height), (16, 32));
+
+    // Scaled JPEG thumbnail exercising mozjpeg IDCT downscaling
+    let jpeg_info = info("jpeg", 128, 64, false, 6, None);
+    let jpeg_meta = Metadata {
+        orientation: 6,
+        sampling: vec![(1, 1); 3],
+        jpeg: vec![(0xe1, exif(6))],
+        ..Default::default()
+    };
+    let jpeg_bytes = jpeg_encode(&src_pixels, &jpeg_info, &jpeg_meta, 90).unwrap();
+    let (thumb_jpg, jw, jh) = preview(&jpeg_bytes, Some(32)).unwrap();
+    assert_eq!((jw, jh), (16, 32));
+    let dec_tj = pngdeer::codec::decode(&thumb_jpg).unwrap();
+    assert_eq!((dec_tj.width, dec_tj.height), (16, 32));
+}

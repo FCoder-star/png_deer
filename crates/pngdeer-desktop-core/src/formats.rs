@@ -140,7 +140,7 @@ fn validate_icc(data: &[u8]) -> Result<(), String> {
     .map_err(|e| format!("不支持此 ICC 颜色转换：{e}"))?;
     Ok(())
 }
-fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
+fn jpeg_header(data: &[u8], collect_metadata: bool) -> Result<(FormatInfo, Metadata), String> {
     if !data.starts_with(&[255, 216]) {
         return Err("JPEG 文件签名无效".into());
     }
@@ -159,11 +159,9 @@ fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
     let mut exif_seen = false;
     while pos < data.len() {
         if entropy {
-            while pos < data.len() && data[pos] != 255 {
-                pos += 1;
-            }
-            if pos >= data.len() {
-                break;
+            match memchr::memchr(255, &data[pos..]) {
+                Some(offset) => pos += offset,
+                None => break,
             }
         }
         if data[pos] != 255 {
@@ -224,7 +222,9 @@ fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
                 if h == 0 || v == 0 || h > 4 || v > 4 {
                     return Err("JPEG 色度采样无效".into());
                 }
-                m.sampling.push((h.into(), v.into()));
+                if collect_metadata {
+                    m.sampling.push((h.into(), v.into()));
+                }
             }
             frame = Some((w, h));
         }
@@ -256,9 +256,7 @@ fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
                         return Err("JPEG ICC 分片无效".into());
                     }
                     if icc_total.is_some_and(|v| v != payload[13])
-                        || icc_parts
-                            .insert(payload[12], payload[14..].to_vec())
-                            .is_some()
+                        || icc_parts.insert(payload[12], &payload[14..]).is_some()
                     {
                         return Err("JPEG ICC 分片重复或不一致".into());
                     }
@@ -277,7 +275,9 @@ fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
                     ))
                 }
             }
-            m.jpeg.push((marker, payload.to_vec()));
+            if collect_metadata {
+                m.jpeg.push((marker, payload.to_vec()));
+            }
         }
         if marker == 0xda {
             if frame.is_none() {
@@ -294,12 +294,18 @@ fn jpeg_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
         if icc_parts.len() != n as usize {
             return Err("JPEG ICC 分片缺失".into());
         }
-        let all: Vec<u8> = icc_parts.into_values().flatten().collect();
+        let total_len: usize = icc_parts.values().map(|s| s.len()).sum();
+        let mut all = Vec::with_capacity(total_len);
+        for part in icc_parts.into_values() {
+            all.extend_from_slice(part);
+        }
         validate_icc(&all)?;
         if m.grayscale {
             return Err("不支持带 RGB ICC 的灰度 JPEG".into());
         }
-        m.icc = Some(all);
+        if collect_metadata {
+            m.icc = Some(all);
+        }
     }
     Ok((info("jpeg", w, h, false, m.orientation, None), m))
 }
@@ -332,7 +338,7 @@ fn riff_chunks(data: &[u8]) -> Result<Vec<RiffChunk<'_>>, String> {
     }
     Ok(chunks)
 }
-fn webp_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
+fn webp_header(data: &[u8], collect_metadata: bool) -> Result<(FormatInfo, Metadata), String> {
     let chunks = riff_chunks(data)?;
     let mut m = Metadata {
         orientation: 1,
@@ -340,6 +346,7 @@ fn webp_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
     };
     let mut seen = BTreeMap::new();
     let mut meta_len = 0;
+    let mut has_meta = false;
     for (i, (tag, payload)) in chunks.iter().enumerate() {
         if seen.insert(*tag, ()).is_some() {
             return Err("WebP 包含重复 chunk".into());
@@ -364,13 +371,18 @@ fn webp_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
                 if meta_len > MAX_METADATA {
                     return Err("WebP 元数据超过 16 MiB".into());
                 }
-                m.webp.push((*tag, payload.to_vec()));
+                has_meta = true;
+                if collect_metadata {
+                    m.webp.push((*tag, payload.to_vec()));
+                }
                 if tag == b"EXIF" {
                     m.orientation = exif_orientation(payload)?;
                 }
                 if tag == b"ICCP" {
                     validate_icc(payload)?;
-                    m.icc = Some(payload.to_vec());
+                    if collect_metadata {
+                        m.icc = Some(payload.to_vec());
+                    }
                 }
             }
             _ => {
@@ -390,7 +402,7 @@ fn webp_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
                 return Err("WebP 元数据标志不一致".into());
             }
         }
-    } else if !m.webp.is_empty() || seen.contains_key(b"ALPH") {
+    } else if has_meta || seen.contains_key(b"ALPH") {
         return Err("WebP 扩展信息缺少 VP8X".into());
     }
     let f = webp::BitstreamFeatures::new(data).ok_or("WebP 图像头无法解码")?;
@@ -424,20 +436,31 @@ fn webp_header(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
         m,
     ))
 }
-fn parse(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
+fn parse_with_options(data: &[u8], collect_metadata: bool) -> Result<(FormatInfo, Metadata), String> {
     if data.len() as u64 > crate::MAX_INPUT_BYTES {
         return Err("文件超过 128 MiB 限制".into());
     }
     if data.starts_with(&[255, 216]) {
-        jpeg_header(data)
+        jpeg_header(data, collect_metadata)
     } else if data.starts_with(b"RIFF") {
-        webp_header(data)
+        webp_header(data, collect_metadata)
     } else {
         Err("不支持的图片格式或文件签名损坏".into())
     }
 }
+fn parse(data: &[u8]) -> Result<(FormatInfo, Metadata), String> {
+    parse_with_options(data, true)
+}
+pub(super) struct ParsedRaster {
+    pub(super) info: FormatInfo,
+    meta: Metadata,
+}
+pub(super) fn parse_image(data: &[u8]) -> Result<ParsedRaster, String> {
+    let (info, meta) = parse(data)?;
+    Ok(ParsedRaster { info, meta })
+}
 pub fn inspect(data: &[u8]) -> Result<FormatInfo, String> {
-    parse(data).map(|(i, _)| i)
+    parse_with_options(data, false).map(|(i, _)| i)
 }
 fn jpeg_guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f))
@@ -463,38 +486,87 @@ fn strict_jpeg_errors() -> mozjpeg_sys::jpeg_error_mgr {
     error.emit_message = Some(jpeg_message);
     error
 }
+struct DecBufferGuard(*mut libwebp_sys::WebPDecBuffer);
+impl Drop for DecBufferGuard {
+    fn drop(&mut self) {
+        unsafe { libwebp_sys::WebPFreeDecBuffer(self.0) };
+    }
+}
+
+fn decode_webp_rgba(
+    data: &[u8],
+    out_w: u32,
+    out_h: u32,
+    use_scaling: bool,
+) -> Result<Vec<[u8; 4]>, String> {
+    let mut config =
+        libwebp_sys::WebPDecoderConfig::new().map_err(|_| "WebP 解码配置初始化失败")?;
+    let stride = i32::try_from(out_w as usize * 4).map_err(|_| "WebP 图像行宽溢出")?;
+    let mut pixels = vec![[0u8; 4]; out_w as usize * out_h as usize];
+    let bytes = pixels.as_flattened_mut();
+    config.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA = libwebp_sys::WebPRGBABuffer {
+        rgba: bytes.as_mut_ptr(),
+        stride,
+        size: bytes.len(),
+    };
+    if use_scaling {
+        config.options.use_scaling = 1;
+        config.options.scaled_width = out_w as i32;
+        config.options.scaled_height = out_h as i32;
+    }
+    config.options.use_threads = 1;
+    let status = unsafe {
+        let _guard = DecBufferGuard(&mut config.output);
+        libwebp_sys::WebPDecode(data.as_ptr(), data.len(), &mut config)
+    };
+    if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
+        || config.output.width != out_w as i32
+        || config.output.height != out_h as i32
+    {
+        return Err("WebP 像素解码失败".into());
+    }
+    Ok(pixels)
+}
+
+fn decode_jpeg_rgba(data: &[u8], scale_num: Option<u8>) -> Result<(Vec<[u8; 4]>, u32, u32), String> {
+    jpeg_guard(|| {
+        let mut decoder = mozjpeg::Decompress::with_err(strict_jpeg_errors())
+            .from_mem(data)
+            .map_err(|e| format!("JPEG 解码失败：{e}"))?;
+        if !matches!(
+            decoder.color_space(),
+            mozjpeg::ColorSpace::JCS_RGB
+                | mozjpeg::ColorSpace::JCS_YCbCr
+                | mozjpeg::ColorSpace::JCS_GRAYSCALE
+        ) {
+            return Err("不支持此 JPEG 色彩空间".into());
+        }
+        if let Some(num) = scale_num {
+            decoder.scale(num);
+        }
+        let mut d = decoder.rgba().map_err(|e| e.to_string())?;
+        let w = d.width() as u32;
+        let h = d.height() as u32;
+        let pixels = d.read_scanlines::<[u8; 4]>().map_err(|e| e.to_string())?;
+        d.finish().map_err(|e| e.to_string())?;
+        if pixels.len() != w as usize * h as usize {
+            return Err("解码像素数量与图像尺寸不符".into());
+        }
+        Ok((pixels, w, h))
+    })
+}
+
 pub(super) fn decode(data: &[u8], i: &FormatInfo) -> Result<Vec<[u8; 4]>, String> {
     let pixels = if i.format == "jpeg" {
-        jpeg_guard(|| {
-            let decoder = mozjpeg::Decompress::with_err(strict_jpeg_errors())
-                .from_mem(data)
-                .map_err(|e| format!("JPEG 解码失败：{e}"))?;
-            if !matches!(
-                decoder.color_space(),
-                mozjpeg::ColorSpace::JCS_RGB
-                    | mozjpeg::ColorSpace::JCS_YCbCr
-                    | mozjpeg::ColorSpace::JCS_GRAYSCALE
-            ) {
-                return Err("不支持此 JPEG 色彩空间".into());
-            }
-            let mut d = decoder.rgba().map_err(|e| e.to_string())?;
-            let pixels = d.read_scanlines::<[u8; 4]>().map_err(|e| e.to_string())?;
-            d.finish().map_err(|e| e.to_string())?;
-            Ok(pixels)
-        })?
-    } else {
-        let d = webp::Decoder::new(data)
-            .decode()
-            .ok_or("WebP 像素解码失败")?;
-        if d.is_alpha() {
-            d.as_chunks::<4>().0.to_vec()
-        } else {
-            d.as_chunks::<3>()
-                .0
-                .iter()
-                .map(|p| [p[0], p[1], p[2], 255])
-                .collect()
+        let (pixels, w, h) = decode_jpeg_rgba(data, None)?;
+        if (w, h) != (i.width, i.height) {
+            return Err("解码像素数量与图像尺寸不符".into());
         }
+        pixels
+    } else {
+        decode_webp_rgba(data, i.width, i.height, false)?
     };
     if pixels.len() != i.width as usize * i.height as usize {
         return Err("解码像素数量与图像尺寸不符".into());
@@ -518,15 +590,32 @@ fn jpeg_encode(pixels: &[[u8; 4]], i: &FormatInfo, m: &Metadata, q: u8) -> Resul
             c.v_samp_factor = *v;
         }
         let mut c = c.start_compress(Vec::new()).map_err(|e| e.to_string())?;
-        let bytes: Vec<u8> = if m.grayscale {
-            pixels.iter().map(|p| p[0]).collect()
-        } else {
-            pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
-        };
-        c.write_scanlines(&bytes).map_err(|e| e.to_string())?;
+        // Stream 16-row MCU strips through a small reusable buffer instead of allocating a full RGB copy.
+        const STRIP_ROWS: usize = 16;
+        let row_pixels = i.width as usize;
+        let channels = if m.grayscale { 1 } else { 3 };
+        let mut strip = Vec::with_capacity(STRIP_ROWS * row_pixels * channels);
+        for rows in pixels.chunks(STRIP_ROWS * row_pixels) {
+            strip.clear();
+            if m.grayscale {
+                strip.extend(rows.iter().map(|p| p[0]));
+            } else {
+                for p in rows {
+                    strip.extend_from_slice(&[p[0], p[1], p[2]]);
+                }
+            }
+            c.write_scanlines(&strip).map_err(|e| e.to_string())?;
+        }
         let raw = c.finish().map_err(|e| e.to_string())?;
         // Encoder-generated APP0/APP14 describe its color transform; never copy stale Adobe flags.
-        let mut out = raw[..2].to_vec();
+        let meta_size: usize = m
+            .jpeg
+            .iter()
+            .filter(|(tag, _)| *tag != 0xee)
+            .map(|(_, p)| p.len() + 4)
+            .sum();
+        let mut out = Vec::with_capacity(raw.len() + meta_size);
+        out.extend_from_slice(&raw[..2]);
         for (tag, payload) in &m.jpeg {
             if *tag == 0xee {
                 continue;
@@ -543,7 +632,7 @@ fn jpeg_encode(pixels: &[[u8; 4]], i: &FormatInfo, m: &Metadata, q: u8) -> Resul
         } else {
             2
         };
-        out.extend(&raw[start..]);
+        out.extend_from_slice(&raw[start..]);
         Ok(out)
     })
 }
@@ -606,31 +695,29 @@ pub fn compress(
     {
         return Err("编码设置无效".into());
     }
-    let info = inspect(data)?;
-    if info.format != format {
+    let parsed = parse_image(data)?;
+    if parsed.info.format != format {
         return Err("输入格式与任务格式不一致".into());
     }
-    let pixels = decode(data, &info)?;
-    encode_decoded(data, format, jpeg_quality, webp_mode, webp_quality, &pixels)
+    let pixels = decode(data, &parsed.info)?;
+    let (out, lossless) = encode_candidate(&parsed, jpeg_quality, webp_mode, webp_quality, &pixels)?;
+    verify_encoded(&parsed, &out, &pixels, lossless)?;
+    Ok(out)
 }
-pub(super) fn encode_decoded(
-    data: &[u8],
-    format: &str,
+pub(super) fn encode_candidate(
+    parsed: &ParsedRaster,
     jpeg_quality: u8,
     webp_mode: &str,
     webp_quality: u8,
     pixels: &[[u8; 4]],
-) -> Result<Vec<u8>, String> {
-    let (i, m) = parse(data)?;
-    if i.format != format {
-        return Err("输入格式与任务格式不一致".into());
-    }
+) -> Result<(Vec<u8>, bool), String> {
+    let i = &parsed.info;
+    let m = &parsed.meta;
     let lossless = webp_mode == "lossless"
         || (webp_mode == "preserve" && i.webp_encoding.as_deref() == Some("lossless"));
-    let out = if format == "jpeg" {
-        jpeg_encode(pixels, &i, &m, jpeg_quality)?
+    let out = if i.format == "jpeg" {
+        jpeg_encode(pixels, i, m, jpeg_quality)?
     } else {
-        let bytes: Vec<u8> = pixels.iter().flatten().copied().collect();
         let mut config = webp::WebPConfig::new().map_err(|_| "WebP 配置初始化失败")?;
         config.lossless = i32::from(lossless);
         config.quality = if lossless { 75.0 } else { webp_quality.into() };
@@ -638,18 +725,31 @@ pub(super) fn encode_decoded(
         config.exact = 1;
         config.alpha_quality = 100;
         config.near_lossless = 100;
-        let encoded = webp::Encoder::from_rgba(&bytes, i.width, i.height)
+        if u64::from(i.width) * u64::from(i.height) >= 65_536 {
+            config.thread_level = 1;
+        }
+        let encoded = webp::Encoder::from_rgba(pixels.as_flattened(), i.width, i.height)
             .encode_advanced(&config)
             .map_err(|e| format!("WebP 编码失败：{e:?}"))?;
-        webp_mux(&encoded, &m)?
+        webp_mux(&encoded, m)?
     };
-    let (oi, om) = parse(&out)?;
+    Ok((out, lossless))
+}
+pub(super) fn verify_encoded(
+    parsed: &ParsedRaster,
+    out: &[u8],
+    pixels: &[[u8; 4]],
+    lossless: bool,
+) -> Result<FormatInfo, String> {
+    let i = &parsed.info;
+    let m = &parsed.meta;
+    let (oi, om) = parse(out)?;
     if (oi.width, oi.height, oi.orientation) != (i.width, i.height, i.orientation)
         || om.icc != m.icc
     {
         return Err("输出尺寸、方向或 ICC 校验失败".into());
     }
-    if format == "jpeg" {
+    if i.format == "jpeg" {
         let source_has_app0 = m.jpeg.iter().any(|(tag, _)| *tag == 0xe0);
         let metadata = |m: &Metadata| {
             m.jpeg
@@ -658,7 +758,7 @@ pub(super) fn encode_decoded(
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        if metadata(&m) != metadata(&om) {
+        if metadata(m) != metadata(&om) {
             return Err("JPEG 元数据校验失败".into());
         }
     } else {
@@ -668,80 +768,93 @@ pub(super) fn encode_decoded(
             return Err("WebP 元数据校验失败".into());
         }
     }
-    let decoded = decode(&out, &oi)?;
-    if format == "webp"
+    let decoded = decode(out, &oi)?;
+    if i.format == "webp"
         && (pixels.iter().zip(&decoded).any(|(a, b)| a[3] != b[3])
             || (lossless && pixels != decoded))
     {
         return Err("WebP 透明通道或无损像素校验失败".into());
     }
-    Ok(out)
+    Ok(oi)
 }
 pub fn preview(data: &[u8], max_side: Option<u32>) -> Result<(Vec<u8>, u32, u32), String> {
     if max_side.is_some_and(|s| s == 0 || s > 2048) {
         return Err("预览边长须为 1–2048".into());
     }
     let (i, m) = parse(data)?;
-    let pixels = decode(data, &i)?;
     let scale = max_side.map_or(1.0, |side| {
         (side as f64 / i.display_width.max(i.display_height) as f64).min(1.0)
     });
     let w = ((i.display_width as f64 * scale).round() as u32).max(1);
     let h = ((i.display_height as f64 * scale).round() as u32).max(1);
-    let mut display = Vec::with_capacity(w as usize * h as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let dx = x as u64 * i.display_width as u64 / w as u64;
-            let dy = y as u64 * i.display_height as u64 / h as u64;
-            let sw = i.width as u64;
-            let sh = i.height as u64;
-            let (sx, sy) = match i.orientation {
-                2 => (sw - 1 - dx, dy),
-                3 => (sw - 1 - dx, sh - 1 - dy),
-                4 => (dx, sh - 1 - dy),
-                5 => (dy, dx),
-                6 => (dy, sh - 1 - dx),
-                7 => (sw - 1 - dy, sh - 1 - dx),
-                8 => (sw - 1 - dy, dx),
-                _ => (dx, dy),
-            };
-            display.push(pixels[(sy * sw + sx) as usize]);
-        }
-    }
-    drop(pixels);
-    if let Some(icc) = m.icc {
-        let profile = lcms2::Profile::new_icc(&icc).map_err(|e| e.to_string())?;
-        let transform: lcms2::Transform<[u8; 3], [u8; 3]> = lcms2::Transform::new(
-            &profile,
-            lcms2::PixelFormat::RGB_8,
-            &lcms2::Profile::new_srgb(),
-            lcms2::PixelFormat::RGB_8,
-            lcms2::Intent::Perceptual,
+    let (target_raw_w, target_raw_h) = if i.orientation >= 5 { (h, w) } else { (w, h) };
+    let (pixels, src_w, src_h) = if i.format == "jpeg" {
+        let scale_num = if target_raw_w < i.width || target_raw_h < i.height {
+            (1u8..=8)
+                .find(|&num| {
+                    (u64::from(i.width) * u64::from(num)).div_ceil(8) >= u64::from(target_raw_w)
+                        && (u64::from(i.height) * u64::from(num)).div_ceil(8)
+                            >= u64::from(target_raw_h)
+                })
+                .filter(|&num| num < 8)
+        } else {
+            None
+        };
+        decode_jpeg_rgba(data, scale_num)?
+    } else if target_raw_w < i.width || target_raw_h < i.height {
+        (
+            decode_webp_rgba(data, target_raw_w, target_raw_h, true)?,
+            target_raw_w,
+            target_raw_h,
         )
-        .map_err(|e| e.to_string())?;
-        // Convert a row at a time: avoid another full image allocation for color management.
-        for row in display.chunks_mut(w as usize) {
-            let rgb: Vec<[u8; 3]> = row.iter().map(|p| [p[0], p[1], p[2]]).collect();
-            let mut converted = vec![[0; 3]; rgb.len()];
-            transform.transform_pixels(&rgb, &mut converted);
-            for (p, c) in row.iter_mut().zip(converted) {
-                p[..3].copy_from_slice(&c);
+    } else {
+        (decode_webp_rgba(data, i.width, i.height, false)?, i.width, i.height)
+    };
+    let mut display = if i.orientation == 1 && src_w == w && src_h == h {
+        pixels
+    } else {
+        let (src_dw, src_dh) = if i.orientation >= 5 {
+            (src_h as u64, src_w as u64)
+        } else {
+            (src_w as u64, src_h as u64)
+        };
+        let sw = src_w as u64;
+        let sh = src_h as u64;
+        let mut out = Vec::with_capacity(w as usize * h as usize);
+        for y in 0..h {
+            let dy = y as u64 * src_dh / h as u64;
+            for x in 0..w {
+                let dx = x as u64 * src_dw / w as u64;
+                let (sx, sy) = match i.orientation {
+                    2 => (sw - 1 - dx, dy),
+                    3 => (sw - 1 - dx, sh - 1 - dy),
+                    4 => (dx, sh - 1 - dy),
+                    5 => (dy, dx),
+                    6 => (dy, sh - 1 - dx),
+                    7 => (sw - 1 - dy, sh - 1 - dx),
+                    8 => (sw - 1 - dy, dx),
+                    _ => (dx, dy),
+                };
+                out.push(pixels[(sy * sw + sx) as usize]);
             }
         }
+        out
+    };
+    if let Some(icc) = m.icc {
+        let profile = lcms2::Profile::new_icc(&icc).map_err(|e| e.to_string())?;
+        let transform: lcms2::Transform<[u8; 4], [u8; 4]> = lcms2::Transform::new_flags(
+            &profile,
+            lcms2::PixelFormat::RGBA_8,
+            &lcms2::Profile::new_srgb(),
+            lcms2::PixelFormat::RGBA_8,
+            lcms2::Intent::Perceptual,
+            lcms2::Flags::COPY_ALPHA,
+        )
+        .map_err(|e| e.to_string())?;
+        transform.transform_in_place(&mut display);
     }
-    let pixels: Vec<pngdeer::RGBA> = display
-        .into_iter()
-        .map(|p| pngdeer::RGBA::new(p[0], p[1], p[2], p[3]))
-        .collect();
-    let raw = pngdeer::codec::encode_rgba(&pixels, w as usize, h as usize);
-    // encode_rgba emits IHDR first (33 bytes including signature). Add an
-    // explicit sRGB tag so a viewer does not infer the display's color profile.
-    let mut png = Vec::with_capacity(raw.len() + 13);
-    png.extend(&raw[..33]);
-    png.extend(1_u32.to_be_bytes());
-    png.extend(b"sRGB\0");
-    png.extend(crc32fast::hash(b"sRGB\0").to_be_bytes());
-    png.extend(&raw[33..]);
+    // Emit fast preview PNG with explicit sRGB tag immediately after IHDR (bytes 33..46).
+    let png = crate::encode_preview_png(&display, w, h, true);
     Ok((png, w, h))
 }
 

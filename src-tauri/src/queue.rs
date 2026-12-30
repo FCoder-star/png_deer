@@ -14,6 +14,36 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+pub fn task_memory_cost(t: &Task) -> u64 {
+    let pixels = u64::from(t.width) * u64::from(t.height);
+    match t.format.as_deref() {
+        Some("jpeg" | "webp") => 32 * 1024 * 1024 + 24 * pixels + 4 * t.bytes,
+        _ => 64 * 1024 * 1024 + 64 * pixels + 4 * t.bytes,
+    }
+}
+
+pub fn is_png_task(t: &Task) -> bool {
+    t.format.as_deref().unwrap_or("png") == "png"
+}
+
+pub fn queue_budget(available: u64) -> u64 {
+    // Reserve three quarters of available RAM for the OS, previews and
+    // codec overhead.
+    (available / 4).min(768 * 1024 * 1024)
+}
+
+pub enum ClaimOutcome {
+    Task {
+        index: usize,
+        task: Task,
+        settings: Settings,
+        is_png: bool,
+        cost: u64,
+    },
+    Wait,
+    Done,
+}
+
 pub struct Queue {
     pub tasks: Vec<Task>,
     pub running: bool,
@@ -23,6 +53,9 @@ pub struct Queue {
     pub settings: Settings,
     pub revision: u64,
     cursor: usize,
+    pub active_tasks: usize,
+    pub active_png: usize,
+    pub in_flight_bytes: u64,
     pub(super) frozen: HashMap<String, Settings>,
 }
 
@@ -34,6 +67,9 @@ impl Queue {
             stopping: false,
             paused: false,
             cursor: 0,
+            active_tasks: 0,
+            active_png: 0,
+            in_flight_bytes: 0,
             scanning: false,
             settings,
             revision: 0,
@@ -124,19 +160,132 @@ impl Queue {
             }
         }
         self.cursor = 0;
+        self.active_tasks = 0;
+        self.active_png = 0;
+        self.in_flight_bytes = 0;
         self.paused = false;
         self.running = true;
         self.stopping = false;
         Ok(())
     }
+    pub fn waiting_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status == "waiting").count()
+    }
     pub fn peek(&self) -> Option<usize> {
         (self.cursor..self.tasks.len()).find(|&i| self.tasks[i].status == "waiting")
     }
+    /// Continuously claims one eligible task without a batch barrier, respecting
+    /// total worker slots, per-format PNG concurrency limits (to avoid Rayon
+    /// oversubscription), and live in-flight memory accounting.
+    pub fn claim_one(
+        &mut self,
+        max_workers: usize,
+        max_png: usize,
+        available: u64,
+    ) -> ClaimOutcome {
+        if !self.running {
+            return ClaimOutcome::Done;
+        }
+        if self.stopping {
+            if self.active_tasks == 0 {
+                self.paused = false;
+                self.running = false;
+                self.stopping = false;
+                return ClaimOutcome::Done;
+            }
+            return ClaimOutcome::Wait;
+        }
+        let Some(first) = self.peek() else {
+            if self.active_tasks == 0 {
+                self.paused = false;
+                self.running = false;
+                return ClaimOutcome::Done;
+            }
+            return ClaimOutcome::Wait;
+        };
+        self.cursor = first;
+        if self.paused || self.active_tasks >= max_workers {
+            return ClaimOutcome::Wait;
+        }
+        let budget = queue_budget(available);
+        let remaining = budget.saturating_sub(self.in_flight_bytes);
+        let selected = if self.active_tasks == 0 {
+            // Admit at least one bounded image when idle to avoid starvation.
+            Some(first)
+        } else {
+            let head = &self.tasks[first];
+            let head_png = is_png_task(head);
+            let head_cost = task_memory_cost(head);
+            if (!head_png || self.active_png < max_png) && head_cost <= remaining {
+                Some(first)
+            } else if head_png && self.active_png >= max_png {
+                // PNG slots are saturated (pngdeer uses internal Rayon parallelism),
+                // so let idle workers process waiting JPEG/WebP tasks in parallel.
+                (first + 1..self.tasks.len()).find(|&idx| {
+                    let t = &self.tasks[idx];
+                    t.status == "waiting" && !is_png_task(t) && task_memory_cost(t) <= remaining
+                })
+            } else {
+                None
+            }
+        };
+        let Some(index) = selected else {
+            return ClaimOutcome::Wait;
+        };
+        let is_png = is_png_task(&self.tasks[index]);
+        let cost = task_memory_cost(&self.tasks[index]);
+        let task = &mut self.tasks[index];
+        task.status = "processing".into();
+        task.error = None;
+        let task_clone = task.clone();
+        let settings = self
+            .frozen
+            .get(&task_clone.id)
+            .cloned()
+            .unwrap_or_else(|| self.settings.clone());
+        self.active_tasks += 1;
+        if is_png {
+            self.active_png += 1;
+        }
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(cost);
+        if index == self.cursor {
+            self.cursor = index + 1;
+        }
+        ClaimOutcome::Task {
+            index,
+            task: task_clone,
+            settings,
+            is_png,
+            cost,
+        }
+    }
+    /// Records task completion, releases its live memory/format slot, and
+    /// transitions the queue to idle if this was the final active task.
+    pub fn finish_and_release(
+        &mut self,
+        i: usize,
+        is_png: bool,
+        cost: u64,
+        result: Result<Task, String>,
+    ) -> bool {
+        self.finish_at(i, result);
+        self.active_tasks = self.active_tasks.saturating_sub(1);
+        if is_png {
+            self.active_png = self.active_png.saturating_sub(1);
+        }
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(cost);
+        if self.active_tasks == 0 && (self.stopping || self.peek().is_none()) {
+            self.paused = false;
+            self.running = false;
+            self.stopping = false;
+            return true;
+        }
+        false
+    }
+    #[cfg(test)]
     pub fn claim(&mut self, slots: usize, available: u64) -> Vec<(usize, Task, Settings)> {
         let mut batch = Vec::new();
-        // Reserve three quarters of available RAM for the OS, previews and
-        // codec overhead. Admit at least one bounded image to avoid starvation.
-        let mut budget = (available / 4).min(768 * 1024 * 1024);
+        let mut budget = queue_budget(available);
         if self.stopping || self.peek().is_none() {
             self.next();
             return batch;
@@ -146,9 +295,7 @@ impl Queue {
         }
         while batch.len() < slots {
             let Some(i) = self.peek() else { break };
-            let t = &self.tasks[i];
-            let cost =
-                64 * 1024 * 1024 + 64 * u64::from(t.width) * u64::from(t.height) + 4 * t.bytes;
+            let cost = task_memory_cost(&self.tasks[i]);
             if !batch.is_empty() && cost > budget {
                 break;
             }
@@ -161,6 +308,7 @@ impl Queue {
         }
         batch
     }
+    #[cfg(test)]
     pub fn next(&mut self) -> Option<(Task, Settings)> {
         if !self.running {
             return None;
@@ -344,5 +492,117 @@ mod tests {
         assert!(q.claim(2, u64::MAX).is_empty());
         assert!(!q.running);
         assert_eq!(q.tasks[4].status, "waiting");
+    }
+
+    #[test]
+    fn streaming_claim_backfills_immediately_and_caps_png_concurrency() {
+        let mut q = Queue::new(Settings::default());
+        let mut jpg1 = task("j1");
+        jpg1.format = Some("jpeg".into());
+        let mut webp1 = task("w1");
+        webp1.format = Some("webp".into());
+        q.import(vec![
+            task("p1"),
+            task("p2"),
+            task("p3"),
+            jpg1,
+            webp1,
+        ]);
+        q.start(Settings::default()).unwrap();
+
+        // max_workers=4, max_png=2: claims p1, p2, then skips p3 to backfill j1 and w1!
+        let c1 = q.claim_one(4, 2, u64::MAX);
+        let ClaimOutcome::Task { index: i1, task: t1, is_png: ip1, cost: cost1, .. } = c1 else {
+            panic!("expected p1");
+        };
+        assert_eq!(t1.id, "p1");
+        assert!(ip1);
+
+        let ClaimOutcome::Task { index: i2, task: t2, is_png: ip2, cost: cost2, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected p2");
+        };
+        assert_eq!(t2.id, "p2");
+        assert!(ip2);
+
+        let ClaimOutcome::Task { index: i3, task: t3, is_png: ip3, cost: cost3, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected j1 backfill while PNG slots full");
+        };
+        assert_eq!(t3.id, "j1");
+        assert!(!ip3);
+
+        let ClaimOutcome::Task { index: i4, task: t4, is_png: ip4, cost: cost4, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected w1 backfill");
+        };
+        assert_eq!(t4.id, "w1");
+        assert!(!ip4);
+
+        // All 4 worker slots are full now.
+        assert!(matches!(q.claim_one(4, 2, u64::MAX), ClaimOutcome::Wait));
+
+        // Finishing j1 frees a worker slot, but PNG slots are still 2/2 so p3 must wait.
+        assert!(!q.finish_and_release(i3, ip3, cost3, Ok(t3)));
+        assert!(matches!(q.claim_one(4, 2, u64::MAX), ClaimOutcome::Wait));
+
+        // Finishing p1 immediately unlocks p3 without waiting for p2 or w1 (no batch barrier!).
+        assert!(!q.finish_and_release(i1, ip1, cost1, Ok(t1)));
+        let ClaimOutcome::Task { index: i5, task: t5, is_png: ip5, cost: cost5, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected p3 once a PNG slot freed");
+        };
+        assert_eq!(t5.id, "p3");
+        assert!(ip5);
+
+        // Finish remaining tasks; only the very last finish transitions queue to idle.
+        assert!(!q.finish_and_release(i2, ip2, cost2, Ok(t2)));
+        assert!(!q.finish_and_release(i4, ip4, cost4, Ok(t4)));
+        assert!(q.finish_and_release(i5, ip5, cost5, Ok(t5)));
+        assert!(!q.running);
+        assert_eq!(q.active_tasks, 0);
+        assert_eq!(q.active_png, 0);
+        assert_eq!(q.in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn streaming_claim_respects_pause_stop_and_live_memory_release() {
+        let mut q = Queue::new(Settings::default());
+        let mut big = task("big");
+        big.width = 5000;
+        big.height = 4000;
+        q.import(vec![task("a"), big, task("c")]);
+        q.start(Settings::default()).unwrap();
+
+        let ClaimOutcome::Task { index: i1, task: t1, is_png: ip1, cost: cost1, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected a");
+        };
+        // big exceeds remaining budget while a is in flight
+        assert!(matches!(q.claim_one(4, 2, u64::MAX), ClaimOutcome::Wait));
+
+        // Once a completes, big is admitted immediately as the lone active task.
+        assert!(!q.finish_and_release(i1, ip1, cost1, Ok(t1)));
+        let ClaimOutcome::Task { index: i2, task: t2, is_png: ip2, cost: cost2, .. } =
+            q.claim_one(4, 2, u64::MAX)
+        else {
+            panic!("expected big after a released memory");
+        };
+        assert_eq!(t2.id, "big");
+
+        // Pausing + stopping while big is active waits until big completes, then terminates cleanly.
+        q.paused = true;
+        q.stopping = true;
+        assert!(matches!(q.claim_one(4, 2, u64::MAX), ClaimOutcome::Wait));
+        assert!(q.finish_and_release(i2, ip2, cost2, Ok(t2)));
+        assert!(!q.running);
+        assert!(!q.paused);
+        assert!(!q.stopping);
+        assert_eq!(q.tasks[2].status, "waiting");
     }
 }

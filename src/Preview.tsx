@@ -37,8 +37,11 @@ export default function Preview({
     if (!dialog.current?.open) dialog.current?.showModal();
     let active = true;
     const urls: string[] = [];
-    const load = async (args: Parameters<typeof previewData>[0]) => {
-      const data = await previewData(args);
+    const load = async (
+      args: Parameters<typeof previewData>[0],
+      key: string,
+    ) => {
+      const data = await previewData(args, key);
       if (active) urls.push(data.dataUrl);
       else URL.revokeObjectURL(data.dataUrl);
       return data;
@@ -48,23 +51,55 @@ export default function Preview({
     setError("");
     void (async () => {
       try {
-        const a = await load({
-          id: task.id,
-          output: replacedSource,
-          full: fullMode,
-        });
-        if (!active) return;
-        setOriginal(a);
-        if (task.outputPath && !replacedSource) {
-          const b = await load({
+        const modeKey = fullMode ? "full" : 2048;
+        const origKey = JSON.stringify([
+          "preview",
+          task.id,
+          replacedSource ? "out" : "src",
+          replacedSource ? task.outputPath : task.fingerprint,
+          replacedSource ? task.outputBytes : task.modifiedMs,
+          modeKey,
+        ]);
+        const origPromise = load(
+          {
             id: task.id,
-            output: true,
+            output: replacedSource,
             full: fullMode,
-          });
+          },
+          origKey,
+        );
+        if (task.outputPath && !replacedSource) {
+          const resKey = JSON.stringify([
+            "preview",
+            task.id,
+            "out",
+            task.outputPath,
+            task.outputBytes,
+            modeKey,
+          ]);
+          const resPromise = load(
+            {
+              id: task.id,
+              output: true,
+              full: fullMode,
+            },
+            resKey,
+          );
+          origPromise
+            .then((a) => {
+              if (active) setOriginal(a);
+            })
+            .catch(() => {});
+          const [a, b] = await Promise.all([origPromise, resPromise]);
           if (!active) return;
+          setOriginal(a);
           if (a.width !== b.width || a.height !== b.height)
             throw new Error("原图与输出显示尺寸不一致，无法叠加对比。");
           setResult(b);
+        } else {
+          const a = await origPromise;
+          if (!active) return;
+          setOriginal(a);
         }
       } catch (e) {
         if (active) setError(String(e));
@@ -79,6 +114,7 @@ export default function Preview({
     task.fingerprint,
     task.modifiedMs,
     task.outputPath,
+    task.outputBytes,
     fullMode,
     replacedSource,
   ]);

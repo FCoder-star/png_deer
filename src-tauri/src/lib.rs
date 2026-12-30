@@ -1,7 +1,7 @@
 mod queue;
 
-use pngdeer_desktop_core::{scan_report, validate_settings, ImportReport, Settings};
-use queue::{Queue, Snapshot};
+use pngdeer_desktop_core::{scan_report, validate_settings, ImportReport, Settings, Task};
+use queue::{ClaimOutcome, Queue, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -9,16 +9,134 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
+    time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
 
+const MAX_PREVIEW_CONCURRENCY: usize = 2;
+const PREVIEW_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
+const MEMORY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct PreviewBudgetState {
+    active: usize,
+    bytes: u64,
+}
+
+/// Bounds concurrent preview/thumbnail decoding without blocking on batch compression.
+struct PreviewBudget {
+    state: Mutex<PreviewBudgetState>,
+    notify: Condvar,
+}
+
+impl PreviewBudget {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PreviewBudgetState::default()),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, estimated_bytes: u64) -> PreviewPermit {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.active >= MAX_PREVIEW_CONCURRENCY
+            || (state.active > 0
+                && state.bytes.saturating_add(estimated_bytes) > PREVIEW_BUDGET_BYTES)
+        {
+            state = self
+                .notify
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.active += 1;
+        state.bytes = state.bytes.saturating_add(estimated_bytes);
+        PreviewPermit {
+            budget: Arc::clone(self),
+            bytes: estimated_bytes,
+        }
+    }
+
+    fn reserved_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes
+    }
+}
+
+struct PreviewPermit {
+    budget: Arc<PreviewBudget>,
+    bytes: u64,
+}
+
+impl Drop for PreviewPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        state.bytes = state.bytes.saturating_sub(self.bytes);
+        self.budget.notify.notify_all();
+    }
+}
+
+fn preview_memory_cost(task: &Task, max_side: Option<u32>) -> u64 {
+    let pixels = u64::from(task.width) * u64::from(task.height);
+    let max_dim = task.width.max(task.height);
+    match (task.format.as_deref(), max_side) {
+        // Small PNGs within max_side are passed through without decoding.
+        (Some("png"), Some(side)) if max_dim <= side => task.bytes.saturating_mul(2),
+        // JPEG/WebP thumbnails use decoder-side scaling, keeping decoded memory small.
+        (Some("jpeg" | "webp"), Some(side)) if max_dim > side => {
+            let scaled = u64::from(side) * u64::from(side);
+            task.bytes.saturating_add(scaled.saturating_mul(12))
+        }
+        _ => task.bytes.saturating_add(pixels.saturating_mul(8)),
+    }
+}
+
+struct MemoryMonitor {
+    state: Mutex<(sysinfo::System, Option<Instant>, u64)>,
+}
+
+impl MemoryMonitor {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((sysinfo::System::new(), None, 0)),
+        }
+    }
+
+    fn available_memory(&self) -> u64 {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if guard
+            .1
+            .is_none_or(|last| now.duration_since(last) >= MEMORY_REFRESH_INTERVAL)
+        {
+            guard.0.refresh_memory();
+            guard.2 = guard.0.available_memory();
+            guard.1 = Some(now);
+        }
+        guard.2
+    }
+}
+
 struct DesktopState {
     queue: Arc<Mutex<Queue>>,
+    queue_notify: Arc<Condvar>,
     cancel_scan: Arc<AtomicBool>,
     config: PathBuf,
-    image_gate: Arc<Mutex<()>>,
+    preview_budget: Arc<PreviewBudget>,
 }
 
 fn lock(state: &DesktopState) -> Result<std::sync::MutexGuard<'_, Queue>, String> {
@@ -160,7 +278,7 @@ fn start_queue(
     confirm_overwrite: bool,
 ) -> Result<(), String> {
     validate_settings(&settings)?;
-    {
+    let waiting_count = {
         let mut q = lock(&state)?;
         if q.running || q.scanning {
             return Err("任务或扫描已经运行".into());
@@ -171,56 +289,83 @@ fn start_queue(
         }
         q.start(settings)?;
         publish(&app, &mut q);
-    }
+        q.waiting_count()
+    };
     let queue = state.queue.clone();
-    let gate = state.image_gate.clone();
+    let queue_notify = state.queue_notify.clone();
+    let preview_budget = state.preview_budget.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let slots = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let max_workers = cores.clamp(1, 8);
+        let max_png = (cores / 2).clamp(1, 2);
+        let worker_count = waiting_count.clamp(1, max_workers);
         let index = pngdeer_desktop_core::OutputIndex::default();
-        let mut system = sysinfo::System::new();
-        loop {
-            let guard = gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            system.refresh_memory();
-            let batch = {
-                let Ok(mut q) = queue.lock() else { break };
-                let batch = q.claim(slots, system.available_memory());
-                if !q.running {
-                    publish(&app, &mut q);
-                    break;
-                }
-                if !batch.is_empty() {
-                    delta(&app, &mut q, batch.iter().map(|(i, _, _)| *i));
-                }
-                batch
-            };
-            if batch.is_empty() {
-                drop(guard);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-            std::thread::scope(|scope| {
-                for (i, task, settings) in batch {
-                    let (index, queue, app) = (&index, &queue, &app);
-                    scope.spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            pngdeer_desktop_core::process_indexed(
-                                &task,
-                                &settings,
-                                confirm_overwrite,
-                                index,
-                            )
-                        }))
-                        .unwrap_or_else(|_| Err("压缩核心遇到异常，该文件处理失败".into()));
-                        if let Ok(mut q) = queue.lock() {
-                            q.finish_at(i, result);
-                            delta(app, &mut q, [i]);
+        let memory = MemoryMonitor::new();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let (queue, queue_notify, preview_budget, index, memory, app) = (
+                    &queue,
+                    &queue_notify,
+                    &preview_budget,
+                    &index,
+                    &memory,
+                    &app,
+                );
+                scope.spawn(move || loop {
+                    let available = memory
+                        .available_memory()
+                        .saturating_sub(preview_budget.reserved_bytes());
+                    let claimed = {
+                        let Ok(mut q) = queue.lock() else { break };
+                        let was_running = q.running;
+                        match q.claim_one(max_workers, max_png, available) {
+                            ClaimOutcome::Task {
+                                index: task_index,
+                                task,
+                                settings,
+                                is_png,
+                                cost,
+                            } => {
+                                delta(app, &mut q, [task_index]);
+                                Some((task_index, task, settings, is_png, cost))
+                            }
+                            ClaimOutcome::Wait => {
+                                let _ = queue_notify.wait_timeout(q, MEMORY_REFRESH_INTERVAL);
+                                continue;
+                            }
+                            ClaimOutcome::Done => {
+                                if was_running {
+                                    publish(app, &mut q);
+                                    queue_notify.notify_all();
+                                }
+                                None
+                            }
                         }
-                    });
-                }
-            });
-        }
+                    };
+                    let Some((task_index, task, settings, is_png, cost)) = claimed else {
+                        break;
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pngdeer_desktop_core::process_indexed(
+                            &task,
+                            &settings,
+                            confirm_overwrite,
+                            index,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("压缩核心遇到异常，该文件处理失败".into()));
+                    if let Ok(mut q) = queue.lock() {
+                        let finished_queue = q.finish_and_release(task_index, is_png, cost, result);
+                        if finished_queue {
+                            publish(app, &mut q);
+                        } else {
+                            delta(app, &mut q, [task_index]);
+                        }
+                        queue_notify.notify_all();
+                    }
+                });
+            }
+        });
     });
     Ok(())
 }
@@ -235,7 +380,8 @@ fn pause_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<
     let mut q = lock(&state)?;
     if q.running && !q.stopping {
         q.paused = !q.paused;
-        publish(&app, &mut q)
+        publish(&app, &mut q);
+        state.queue_notify.notify_all();
     }
     Ok(())
 }
@@ -276,6 +422,7 @@ fn stop_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(
         q.stopping = true;
     }
     publish(&app, &mut q);
+    state.queue_notify.notify_all();
     Ok(())
 }
 
@@ -375,20 +522,16 @@ async fn preview_image(
         .find(|task| task.id == id)
         .cloned()
         .ok_or("任务不存在")?;
-    let gate = state.image_gate.clone();
+    let effective_max_side = if full.unwrap_or(false) {
+        None
+    } else {
+        Some(max_side.unwrap_or(2048))
+    };
+    let estimated_bytes = preview_memory_cost(&task, effective_max_side);
+    let preview_budget = state.preview_budget.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes = pngdeer_desktop_core::preview_task(
-            &task,
-            output,
-            if full.unwrap_or(false) {
-                None
-            } else {
-                Some(max_side.unwrap_or(2048))
-            },
-        )?;
+        let _permit = preview_budget.acquire(estimated_bytes);
+        let bytes = pngdeer_desktop_core::preview_task(&task, output, effective_max_side)?;
         // Every preview is normalized PNG, including JPEG/WebP full-size requests.
         if bytes.len() < 24 {
             return Err("预览数据无效".into());
@@ -407,8 +550,9 @@ pub fn run() {
             let settings = load_settings(&config);
             app.manage(DesktopState {
                 queue: Arc::new(Mutex::new(Queue::new(settings))),
+                queue_notify: Arc::new(Condvar::new()),
                 cancel_scan: Arc::new(AtomicBool::new(false)),
-                image_gate: Arc::new(Mutex::new(())),
+                preview_budget: Arc::new(PreviewBudget::new()),
                 config,
             });
             Ok(())
@@ -500,5 +644,31 @@ mod tests {
         persist_settings(&path, &loaded).unwrap();
         let stored: StoredSettings = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(stored.schema_version, 3);
+    }
+
+    #[test]
+    fn preview_budget_allows_bounded_parallelism_and_releases_on_drop() {
+        let budget = Arc::new(PreviewBudget::new());
+        let p1 = budget.acquire(32 * 1024 * 1024);
+        let p2 = budget.acquire(32 * 1024 * 1024);
+        assert_eq!(budget.reserved_bytes(), 64 * 1024 * 1024);
+
+        let waiting = Arc::clone(&budget);
+        let acquired_third = Arc::new(AtomicBool::new(false));
+        let acquired_flag = Arc::clone(&acquired_third);
+        let handle = std::thread::spawn(move || {
+            let _p3 = waiting.acquire(32 * 1024 * 1024);
+            acquired_flag.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!acquired_third.load(Ordering::Acquire));
+
+        drop(p1);
+        handle.join().unwrap();
+        assert!(acquired_third.load(Ordering::Acquire));
+        assert_eq!(budget.reserved_bytes(), 32 * 1024 * 1024);
+        drop(p2);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

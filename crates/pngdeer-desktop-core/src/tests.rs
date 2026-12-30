@@ -228,6 +228,9 @@ fn fingerprint_detects_same_size_content_change() {
 fn preview_is_bounded_and_decodable() {
     let dir = tempfile::tempdir().unwrap();
     let p = fixture(dir.path(), "source.png");
+    let original = fs::read(&p).unwrap();
+    let passthrough = preview(&p.to_string_lossy(), 96).unwrap();
+    assert_eq!(passthrough, original);
     let bytes = preview(&p.to_string_lossy(), 16).unwrap();
     let image = pngdeer::codec::decode(&bytes).unwrap();
     assert_eq!((image.width, image.height), (16, 16));

@@ -2,6 +2,8 @@ name: Desktop checks and internal packages
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
   workflow_dispatch:
 

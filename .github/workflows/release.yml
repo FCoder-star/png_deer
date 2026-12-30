@@ -1,0 +1,162 @@
+name: Build and publish GitHub Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release (recommended for unsigned builds)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS ARM64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - platform: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - name: Install independent image verifier
+        run: python -m pip install Pillow==12.0.0
+      - name: Generate deterministic acceptance fixtures
+        run: python scripts/generate-fixtures.py --output artifacts/fixtures
+      - name: Generate JPEG and WebP acceptance fixtures
+        run: python scripts/generate-format-fixtures.py --output artifacts/format-fixtures
+      - name: Check frontend types and prepare embedded assets
+        run: npm run build
+      - name: Check Rust formatting
+        run: cargo fmt -p pngdeer-desktop -p pngdeer-desktop-core -- --check
+      - name: Rust behavior and real compression tests
+        run: cargo test --workspace --locked
+      - name: Real mixed format compression and independent verification
+        run: python scripts/run-format-smoke.py
+      - name: Build macOS ARM64 DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri -- build --target ${{ matrix.target }} --bundles app
+          mkdir -p release-assets
+          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)
+          test -n "$APP_PATH"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cp -R "$APP_PATH" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create \
+            -volname "PNGDeer Desktop" \
+            -srcfolder "$STAGE" \
+            -ov \
+            -format UDZO \
+            "release-assets/PNGDeer-Desktop-${RELEASE_TAG}-macos-arm64.dmg"
+      - name: Build Windows x64 NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run tauri -- build --target ${{ matrix.target }} --bundles nsis
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $installer = Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer not found in target/${{ matrix.target }}/release/bundle/nsis"
+          }
+          Copy-Item $installer.FullName "release-assets/PNGDeer-Desktop-$($env:RELEASE_TAG)-windows-x64-setup.exe"
+      - name: Upload platform release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      IS_PRERELEASE: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease }}
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum PNGDeer-Desktop-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '> **未签名内部测试版**：当前构建未包含 Apple 公证或 Windows 代码签名证书，仅供内部验证与测试使用。\n\n'
+            printf '### 下载说明\n'
+            printf -- '- **macOS (Apple Silicon / ARM64)**：`PNGDeer-Desktop-%s-macos-arm64.dmg`\n' "$RELEASE_TAG"
+            printf -- '- **Windows (x64，含离线 WebView2 安装器)**：`PNGDeer-Desktop-%s-windows-x64-setup.exe`\n' "$RELEASE_TAG"
+            printf -- '- **校验文件**：`SHA256SUMS.txt`\n\n'
+            printf '### SHA-256\n```text\n'
+            cat release-assets/SHA256SUMS.txt
+            printf '```\n\n- 构建提交：`%s`\n' "$GITHUB_SHA"
+          } > /tmp/release-notes.md
+
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            ARGS=(
+              --title "PNGDeer Desktop ${RELEASE_TAG}"
+              --notes "$(cat /tmp/release-notes.md)"
+              --generate-notes
+              --target "$GITHUB_SHA"
+              -R "$GITHUB_REPOSITORY"
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* "${ARGS[@]}"
+          fi

@@ -68,3 +68,11 @@ macOS 和 Windows 共用 Rust 核心并不证明安装、原生交互和字节�
 `import_paths`现返回 `{snapshot, report}`，区分新增/更新/重复/不支持/排除/不可读/取消，错误明细限量。源指纹改变后重新导入可更新任务。`preview_image`返回 `{dataUrl,width,height}`；JPEG/WebP统一方向与LittleCMS sRGB显示PNG，PNG保留原预览路径。
 
 编码与预览共用image_gate，等待锁时不持队列锁；停止可阻止下一张开始。输出仍保留原文件、按实际格式扩展名、同目录临时写入并不覆盖发布；安全候选不小于原图时输出原字节副本。新引擎为静态链接，App不需要Pillow或外部图片CLI。
+
+## 批量调度与性能架构更新
+
+- 队列执行改为常驻工作池流式调度与 `Condvar` 唤醒：总并发上限为 `cores.clamp(1, 8)`，PNG 因核心内部多线程单独限制为 `(cores / 2).clamp(1, 2)`，空余槽位由 JPEG/WebP 即时补位；内存预算按实时在途任务和活跃预览预留动态扣减。
+- 原全局 `image_gate` 互斥锁替换为有界 `PreviewBudget`（最多 2 路并发、192 MiB 预留上限），预览与压缩不再互相阻塞；JPEG/WebP 预览采用解码期缩放与原地 LittleCMS 转换，前端分离缩略图与大图预览 LRU 缓存并限制缩略图 2 路并发。
+- 后端事件除全量 `queue-update` 和增量 `queue-delta` 外，新增轻量级 `queue-meta` 用于扫描/启停/暂停/设置保存等纯元数据切换，前端按 `revision` 统一保序合并。
+- `scan_report` 改为确定性 DFS 收集路径后分块并行校验，`validate_output_directory` 对父目录和 `source_root` 去重规范化；`vendor/pngdeer` 的位精确热路径优化记录见 `vendor/pngdeer/UPSTREAM.md`。
+

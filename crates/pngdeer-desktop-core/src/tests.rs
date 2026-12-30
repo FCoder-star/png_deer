@@ -603,7 +603,9 @@ fn empty_suffix_requires_consent_only_when_replacing_source() {
     };
     assert!(!replaces_source(&task, &separate).unwrap());
     let exported = process(&task, &separate).unwrap();
-    assert!(exported.output_path.unwrap().ends_with("export/source.png"));
+    assert!(
+        Path::new(&exported.output_path.unwrap()).ends_with(Path::new("export").join("source.png"))
+    );
     assert_eq!(fs::read(&p).unwrap(), original);
     let same = Settings {
         output_dir: Some(dir.path().to_string_lossy().into()),

@@ -2,7 +2,7 @@
 //! texture, at least half strength in smooth gradients, or the nearest entry where a variant asks
 //! for no dithering; and neighbour smoothing (--rdo) afterwards.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::color::{distance, to_color, Color, Nearest, DIM};
 use crate::{par, RGBA};
@@ -30,6 +30,34 @@ const ALPHA_STEP: u8 = 16;
 /// emoji's shading showed at 0.5 came from DEAD_ZONE, not from the strength.
 const SMOOTH_DITHER: f32 = 0.5;
 const SMOOTH_RADIUS: usize = 2;
+
+/// Image-only tables reused across all palette sizes and variants in one search.
+pub(crate) struct RemapContext {
+    pub(crate) src: Vec<Color>,
+    contrast: Vec<f32>,
+    smooth: Vec<bool>,
+    has_smooth: bool,
+    /// None when the image is fully opaque (every pixel is ditherable).
+    dithered: Option<Vec<bool>>,
+}
+
+impl RemapContext {
+    pub(crate) fn new(pixels: &[RGBA], w: usize, h: usize, opaque: bool) -> Self {
+        // Colors repeat (runs, flat areas): convert each run once.
+        let mut src: Vec<Color> = vec![[0.0; DIM]; pixels.len()];
+        par::fill(&mut src, par::CHUNK, |offset, chunk| {
+            for i in 0..chunk.len() {
+                let k = offset + i;
+                chunk[i] = if i > 0 && pixels[k - 1] == pixels[k] { chunk[i - 1] } else { to_color(pixels[k]) };
+            }
+        });
+        let contrast = contrast_map(pixels, &src, w, h);
+        let smooth = smooth_map(&contrast, w, h);
+        let has_smooth = smooth.contains(&true);
+        let dithered = if opaque { None } else { Some(ditherable(pixels, w, h)) };
+        RemapContext { src, contrast, smooth, has_smooth, dithered }
+    }
+}
 
 /// Which pixels take and pass on dithering error: opaque ones, and translucent ones where alpha
 /// changes gently (ALPHA_STEP). Error spread through anti-aliased edges into what they border cost
@@ -108,31 +136,35 @@ fn smooth_map(contrast: &[f32], w: usize, h: usize) -> Vec<bool> {
 /// Palette indices for `pixels`: serpentine Floyd–Steinberg diffusing a share of each error
 /// (`dither`, at least SMOOTH_DITHER in smooth gradients; damped where contrast is high, capped at
 /// MAX_ERROR) among the pixels `ditherable` picks, or the nearest entry where that share is 0.
+#[allow(dead_code)]
 pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32) -> Vec<u8> {
+    let opaque = pixels.iter().all(|p| p.a == 255);
+    let ctx = RemapContext::new(pixels, w, h, opaque);
+    remap_with_context(pixels, w, h, &ctx, palette, dither)
+}
+
+pub(crate) fn remap_with_context(
+    pixels: &[RGBA],
+    w: usize,
+    _h: usize,
+    ctx: &RemapContext,
+    palette: &[RGBA],
+    dither: f32,
+) -> Vec<u8> {
     let pal: Vec<Color> = palette.iter().map(|&c| to_color(c)).collect();
     let nearest = Nearest::new(&pal);
     let mut out = vec![0u8; pixels.len()];
-    // Colors repeat (runs, flat areas): convert each run once, and look up a pixel that takes no
-    // error by its color.
-    let mut src: Vec<Color> = vec![[0.0; DIM]; pixels.len()];
-    par::fill(&mut src, par::CHUNK, |offset, chunk| {
-        for i in 0..chunk.len() {
-            let k = offset + i;
-            chunk[i] = if i > 0 && pixels[k - 1] == pixels[k] { chunk[i - 1] } else { to_color(pixels[k]) };
-        }
-    });
-    let contrast = contrast_map(pixels, &src, w, h);
-    let smooth = smooth_map(&contrast, w, h);
-    if dither <= 0.0 && !smooth.contains(&true) {
-        for (k, part) in par::chunked(pixels, |_, chunk| {
-            let mut cache: HashMap<RGBA, u8> = HashMap::new();
+    if dither <= 0.0 && !ctx.has_smooth {
+        for (k, part) in par::chunked(pixels, |offset, chunk| {
+            let mut cache: FxHashMap<RGBA, u8> = FxHashMap::default();
             let mut last: Option<(RGBA, u8)> = None;
             chunk
                 .iter()
-                .map(|&p| {
+                .enumerate()
+                .map(|(idx, &p)| {
                     let i = match last {
                         Some((q, i)) if q == p => i,
-                        _ => *cache.entry(p).or_insert_with(|| nearest.find(&to_color(p), last.map(|l| l.1)).0),
+                        _ => *cache.entry(p).or_insert_with(|| nearest.find(&ctx.src[offset + idx], last.map(|l| l.1)).0),
                     };
                     last = Some((p, i));
                     i
@@ -146,11 +178,14 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32)
         }
         return out;
     }
-    let dithered = ditherable(pixels, w, h);
+    let src = &ctx.src;
+    let contrast = &ctx.contrast;
+    let smooth = &ctx.smooth;
+    let dithered = ctx.dithered.as_deref();
     let top = 255.0;
     par::fill(&mut out, BAND * w, |offset, band| {
         let y0 = offset / w;
-        let mut exact: HashMap<RGBA, (u8, f32)> = HashMap::new();
+        let mut exact: FxHashMap<RGBA, (u8, f32)> = FxHashMap::default();
         let mut err = vec![[0f32; DIM]; (w + 2) * 2];
         let mut hint = None;
         for y in y0..y0 + band.len() / w {
@@ -161,9 +196,11 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32)
                 let x = if ltr { i } else { w - 1 - i };
                 let k = y * w + x;
                 let c = src[k];
-                if !dithered[k] {
-                    band[k - offset] = nearest.find(&c, hint).0;
-                    continue;
+                if let Some(dmap) = dithered {
+                    if !dmap[k] {
+                        band[k - offset] = nearest.find(&c, hint).0;
+                        continue;
+                    }
                 }
                 let e = err[cur + x + 1];
                 let (want, (j, d)) = if e == [0.0; DIM] {
@@ -195,25 +232,39 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32)
     out
 }
 
-/// Distance between two colors as seen over any background: alpha, and color premultiplied by alpha.
-fn premultiplied_distance(p: RGBA, q: RGBA) -> u32 {
-    let pre = |c: u8, a: u8| c as u32 * a as u32 / 255;
-    [pre(p.r, p.a).abs_diff(pre(q.r, q.a)), pre(p.g, p.a).abs_diff(pre(q.g, q.a)), pre(p.b, p.a).abs_diff(pre(q.b, q.a)), (p.a as u32).abs_diff(q.a as u32)]
-        .into_iter()
-        .max()
-        .unwrap()
+#[inline(always)]
+fn premultiply(p: RGBA) -> [u32; 4] {
+    let a = p.a as u32;
+    [p.r as u32 * a / 255, p.g as u32 * a / 255, p.b as u32 * a / 255, a]
+}
+
+#[inline(always)]
+fn premul_dist(a: [u32; 4], b: [u32; 4]) -> u32 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+        .max(a[3].abs_diff(b[3]))
 }
 
 /// See --rdo: switch pixels to a neighbour's palette entry when it costs at most `delta` in accuracy.
 pub fn prefer_neighbours(pixels: &[RGBA], palette: &[RGBA], indices: &mut [u8], w: usize, delta: u32) {
+    let pal_pre: Vec<[u32; 4]> = palette.iter().map(|&c| premultiply(c)).collect();
     for k in 0..indices.len() {
         let current = indices[k];
-        let neighbours = [(k % w != 0).then(|| indices[k - 1]), (k >= w).then(|| indices[k - w])];
-        if neighbours.contains(&Some(current)) {
+        let left = (k % w != 0).then(|| indices[k - 1]);
+        let up = (k >= w).then(|| indices[k - w]);
+        if left == Some(current) || up == Some(current) {
             continue;
         }
-        let limit = premultiplied_distance(pixels[k], palette[current as usize]) + delta;
-        let best = neighbours.into_iter().flatten().map(|i| (premultiplied_distance(pixels[k], palette[i as usize]), i)).filter(|&(d, _)| d <= limit).min();
+        let p = premultiply(pixels[k]);
+        let limit = premul_dist(p, pal_pre[current as usize]) + delta;
+        let mut best: Option<(u32, u8)> = None;
+        for cand in [left, up].into_iter().flatten() {
+            let d = premul_dist(p, pal_pre[cand as usize]);
+            if d <= limit && best.is_none_or(|b| (d, cand) < b) {
+                best = Some((d, cand));
+            }
+        }
         if let Some((_, i)) = best {
             indices[k] = i;
         }

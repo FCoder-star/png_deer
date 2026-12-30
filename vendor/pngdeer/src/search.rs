@@ -28,8 +28,8 @@ use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Refe
 use rgb::ComponentBytes;
 
 use crate::codec::{encode_palette, palette_size_hint};
-use crate::palette::{self, fits_palette, refine_palette, wu_palette};
-use crate::remap::{prefer_neighbours, remap};
+use crate::palette::{self, fits_palette, refine_palette_with_cache, wu_palette_with_cache, BaseHistogram};
+use crate::remap::{prefer_neighbours, remap_with_context, RemapContext};
 use crate::{Settings, RGBA};
 
 /// Also how close to the target a candidate counts when the target is only just in reach (at 256
@@ -455,6 +455,8 @@ struct Search<'p> {
     factor: usize,
     opaque: bool,
     reference: Option<Ssimulacra2Reference>,
+    base_histogram: Option<BaseHistogram>,
+    remap_ctx: Option<RemapContext>,
     /// Palettes by size and source.
     palettes: HashMap<(u32, Source), Vec<RGBA>>,
     evaluations: HashMap<(u32, Variant), Evaluation>,
@@ -471,6 +473,8 @@ impl<'p> Search<'p> {
             factor: enlargement(w, h),
             opaque: is_opaque(pixels),
             reference: None,
+            base_histogram: None,
+            remap_ctx: None,
             palettes: HashMap::new(),
             evaluations: HashMap::new(),
             clock: options.clock,
@@ -734,25 +738,37 @@ impl<'p> Search<'p> {
             return Ok(());
         }
         let t0 = self.tick();
+        if self.remap_ctx.is_none() {
+            self.remap_ctx = Some(RemapContext::new(self.pixels, self.w, self.h, self.opaque));
+        }
         let palette_key = (colors, variant.source);
         if !self.palettes.contains_key(&palette_key) {
+            if self.base_histogram.is_none() {
+                self.base_histogram = Some(BaseHistogram::new(self.pixels));
+            }
+            let base_hist = self.base_histogram.as_ref().unwrap();
+            let remap_ctx = self.remap_ctx.as_ref().unwrap();
             let palette = match variant.source {
-                Source::Search => palette::SEARCH.palette(self.pixels, self.w, self.h, colors),
-                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, self.h, colors),
+                Source::Search => palette::SEARCH.palette_with_cache(self.pixels, self.w, self.h, colors, base_hist, remap_ctx),
+                Source::Plain => palette::PLAIN.palette_with_cache(self.pixels, self.w, self.h, colors, base_hist, remap_ctx),
                 Source::Refined => {
                     let base = match self.palettes.get(&(colors, Source::Plain)) {
                         Some(palette) => palette.clone(),
-                        None => palette::PLAIN.palette(self.pixels, self.w, self.h, colors),
+                        None => palette::PLAIN.palette_with_cache(self.pixels, self.w, self.h, colors, base_hist, remap_ctx),
                     };
-                    refine_palette(self.pixels, &base, REFINE_ITERATIONS, REFINE_POWER)
+                    refine_palette_with_cache(self.pixels, self.opaque, base_hist, &base, REFINE_ITERATIONS, REFINE_POWER)
                 }
-                Source::Wu => wu_palette(self.pixels, colors as usize).ok_or("Wu's palette needs an opaque image")?,
+                Source::Wu => {
+                    wu_palette_with_cache(self.pixels, self.opaque, colors as usize, base_hist, &remap_ctx.src)
+                        .ok_or("Wu's palette needs an opaque image")?
+                }
             };
             self.palettes.insert(palette_key, palette);
         }
         let t1 = self.tick();
         let palette = self.palettes[&palette_key].clone();
-        let mut indices = remap(self.pixels, self.w, self.h, &palette, variant.dither as f32 / 100.0);
+        let remap_ctx = self.remap_ctx.as_ref().unwrap();
+        let mut indices = remap_with_context(self.pixels, self.w, self.h, remap_ctx, &palette, variant.dither as f32 / 100.0);
         if let Some(delta) = variant.rdo {
             prefer_neighbours(self.pixels, &palette, &mut indices, self.w, delta);
         }

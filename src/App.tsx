@@ -3,7 +3,7 @@ import VirtualRows from "./VirtualRows";
 import { useQueueUpdates } from "./useQueueUpdates";
 import BatchStats from "./BatchStats";
 import Recovery from "./Recovery";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -75,14 +75,13 @@ export default function App() {
       try {
         setError("");
         await invoke(name, args);
-        await refresh();
         return true;
       } catch (e) {
         setError(String(e));
         return false;
       }
     },
-    [refresh],
+    [],
   );
   const importPaths = useCallback(
     async (paths: string[]) => {
@@ -268,7 +267,6 @@ export default function App() {
         confirmOverwrite,
       });
       setOverwritePrompt(null);
-      await refresh();
     } catch (e) {
       if (String(e).startsWith("CONFIRM_OVERWRITE:")) {
         setOverwriteCount(Number(String(e).split(":")[1]));
@@ -289,45 +287,76 @@ export default function App() {
     }
     await startWithSettings(structuredClone(settings));
   };
-  const completed = snapshot.tasks.filter((t) => t.status === "completed");
-  const failures = snapshot.tasks.filter((t) => t.status === "failed").length;
-  const waiting = snapshot.tasks.filter((t) => t.status === "waiting").length;
-  const totalBefore = completed.reduce((sum, t) => sum + t.bytes, 0);
-  const totalAfter = completed.reduce(
-    (sum, t) => sum + (t.outputBytes ?? t.bytes),
-    0,
-  );
-  const saved = Math.max(0, totalBefore - totalAfter);
-  const errors = Array.from(
-    new Set(
-      snapshot.tasks.flatMap((t) =>
-        t.status === "failed" && t.error ? [t.error] : [],
-      ),
-    ),
-  );
-  const visible = snapshot.tasks.filter(
-    (t) =>
-      filter === "all" ||
-      (t.status === filter &&
-        (filter !== "failed" ||
-          !errors.includes(reason) ||
-          t.error === reason)),
-  );
-  const finished = snapshot.tasks.filter((t) =>
-    ["completed", "failed", "skipped"].includes(t.status),
-  ).length;
+  const {
+    completedCount,
+    failures,
+    waiting,
+    totalBefore,
+    saved,
+    errors,
+    finished,
+  } = useMemo(() => {
+    let completedCount = 0;
+    let failures = 0;
+    let waiting = 0;
+    let finished = 0;
+    let totalBefore = 0;
+    let totalAfter = 0;
+    const errorSet = new Set<string>();
+    for (const t of snapshot.tasks) {
+      switch (t.status) {
+        case "completed":
+          completedCount += 1;
+          finished += 1;
+          totalBefore += t.bytes;
+          totalAfter += t.outputBytes ?? t.bytes;
+          break;
+        case "failed":
+          failures += 1;
+          finished += 1;
+          if (t.error) errorSet.add(t.error);
+          break;
+        case "skipped":
+          finished += 1;
+          break;
+        case "waiting":
+          waiting += 1;
+          break;
+      }
+    }
+    return {
+      completedCount,
+      failures,
+      waiting,
+      totalBefore,
+      saved: Math.max(0, totalBefore - totalAfter),
+      errors: Array.from(errorSet),
+      finished,
+    };
+  }, [snapshot.tasks]);
+  const visible = useMemo(() => {
+    if (filter === "all") return snapshot.tasks;
+    const filterByReason = filter === "failed" && errors.includes(reason);
+    return snapshot.tasks.filter(
+      (t) => t.status === filter && (!filterByReason || t.error === reason),
+    );
+  }, [snapshot.tasks, filter, reason, errors]);
   const locked = busy || snapshot.scanning || snapshot.running;
-  const previewTask = preview
-    ? snapshot.tasks.find((task) => task.id === preview.id)
-    : undefined;
+  const previewTask = useMemo(
+    () =>
+      preview
+        ? snapshot.tasks.find((task) => task.id === preview.id)
+        : undefined,
+    [preview, snapshot.tasks],
+  );
   return (
     <div
       className="app-shell"
-      onClick={() => setMenu(null)}
+      onClick={menu ? () => setMenu(null) : undefined}
       onKeyDown={(e) => {
-        if (e.key === "Escape") setMenu(null);
+        if (e.key === "Escape" && menu) setMenu(null);
       }}
-      onWheelCapture={() => setMenu(null)}
+      onWheelCapture={menu ? () => setMenu(null) : undefined}
     >
       {menu && (
         <div className="task-menu" style={{ left: menu.x, top: menu.y }}>
@@ -558,7 +587,7 @@ export default function App() {
               )}
               <button
                 className="text-button"
-                disabled={!completed.length || locked}
+                disabled={!completedCount || locked}
                 onClick={() => void command("clear_completed")}
               >
                 <Icon name="trash" size={14} />
@@ -897,8 +926,8 @@ export default function App() {
                     : "准备好，开始减负"}
             </strong>
             <span>
-              {completed.length
-                ? `${completed.length} 张已完成 · 总体积减少 ${totalBefore ? ((saved / totalBefore) * 100).toFixed(1) : "0.0"}%`
+              {completedCount
+                ? `${completedCount} 张已完成 · 总体积减少 ${totalBefore ? ((saved / totalBefore) * 100).toFixed(1) : "0.0"}%`
                 : "所有图片在本地处理，安全且私密"}
             </span>
           </div>

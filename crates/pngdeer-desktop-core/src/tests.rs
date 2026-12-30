@@ -937,3 +937,47 @@ fn size_first_png_runs_perceptual_search_without_mutating_original() {
     assert_eq!(fs::read(path).unwrap(), original);
     assert!(done.output_bytes.unwrap() <= task.bytes);
 }
+
+#[test]
+fn parallel_scan_preserves_deterministic_order_and_deduplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub_a = dir.path().join("a");
+    let sub_b = dir.path().join("b");
+    let export = dir.path().join("out");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    fs::create_dir_all(&export).unwrap();
+
+    let mut expected = Vec::new();
+    for i in (0..18).rev() {
+        let target_dir = if i % 2 == 0 { &sub_a } else { &sub_b };
+        let name = format!("img_{i:02}.png");
+        let p = fixture(target_dir, &name);
+        expected.push(p.canonicalize().unwrap().to_string_lossy().into_owned());
+    }
+    fs::write(sub_a.join("notes.txt"), b"skip me").unwrap();
+    expected.sort();
+
+    let s = Settings {
+        output_mode: Some("directory".into()),
+        output_dir: Some(export.to_string_lossy().into()),
+        suffix: String::new(),
+        ..Default::default()
+    };
+    let inputs = vec![
+        sub_b.to_string_lossy().into_owned(),
+        sub_a.to_string_lossy().into_owned(),
+        sub_a.join("img_00.png").to_string_lossy().into_owned(),
+    ];
+    let r1 = scan_report(&inputs, &s, || false).unwrap();
+    let r2 = scan_report(&inputs, &s, || false).unwrap();
+    let paths1: Vec<String> = r1.tasks.iter().map(|t| t.path.clone()).collect();
+    let paths2: Vec<String> = r2.tasks.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(paths1, paths2);
+    assert_eq!(paths1.len(), expected.len());
+    assert_eq!(r1.report.duplicates, 1);
+    assert_eq!(r2.report.duplicates, 1);
+    assert!(validate_output_directory(&r1.tasks, &export.to_string_lossy()).is_ok());
+    assert!(validate_output_directory(&r1.tasks, &sub_a.to_string_lossy()).is_err());
+}
+

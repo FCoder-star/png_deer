@@ -31,6 +31,7 @@ oxipng = { version = "10.2.1", default-features = false, optional = true }
 png = "0.18.1"
 rayon = { version = "1", optional = true }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"] }
+rustc-hash = "2"
 
 
 # A disabled upstream WebP-only helper remains in par.rs; PNG builds do not enable it.

@@ -425,6 +425,7 @@ pub fn scan_report(
         report: ImportReport::default(),
     };
     let mut seen = HashSet::new();
+    let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for input in paths {
         if cancel() {
             result.report.cancelled = true;
@@ -515,32 +516,75 @@ pub fn scan_report(
                     result.report.unsupported += 1;
                     continue;
                 }
-                let task = task_for(&p, root.as_deref(), s);
-                if !seen.insert(task.id.clone()) {
-                    result.report.duplicates += 1;
-                    continue;
-                }
-                result.report.discovered += 1;
-                if task.status == "skipped" {
-                    result.report.unsupported += 1;
-                    result
-                        .report
-                        .issue(&p, "unsupported", task.error.clone().unwrap_or_default());
-                }
-                if task.status == "failed" {
-                    if task
-                        .error
-                        .as_deref()
-                        .is_some_and(|e| e.starts_with("无法读取文件"))
-                    {
-                        result.report.unreadable += 1;
-                    }
-                    result
-                        .report
-                        .issue(&p, "invalid", task.error.clone().unwrap_or_default());
-                }
-                result.tasks.push(task);
+                candidates.push((p, root.clone()));
             }
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().clamp(1, 8))
+        .min(candidates.len().max(1));
+    let chunk_size = (workers * 4).max(1);
+    for chunk in candidates.chunks(chunk_size) {
+        if cancel() {
+            result.report.cancelled = true;
+            break;
+        }
+        let batch_tasks: Vec<Task> = if workers == 1 || chunk.len() <= 2 {
+            chunk
+                .iter()
+                .map(|(p, root)| task_for(p, root.as_deref(), s))
+                .collect()
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Task>>> =
+                (0..chunk.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let active_workers = workers.min(chunk.len());
+            std::thread::scope(|scope| {
+                for _ in 0..active_workers {
+                    let (next_idx, slots) = (&next_idx, &slots);
+                    scope.spawn(move || loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= chunk.len() {
+                            break;
+                        }
+                        let (ref p, ref root) = chunk[i];
+                        let task = task_for(p, root.as_deref(), s);
+                        *slots[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|slot| slot.into_inner().unwrap().unwrap())
+                .collect()
+        };
+        for ((p, _), task) in chunk.iter().zip(batch_tasks) {
+            if !seen.insert(task.id.clone()) {
+                result.report.duplicates += 1;
+                continue;
+            }
+            result.report.discovered += 1;
+            if task.status == "skipped" {
+                result.report.unsupported += 1;
+                result
+                    .report
+                    .issue(p, "unsupported", task.error.clone().unwrap_or_default());
+            }
+            if task.status == "failed" {
+                if task
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("无法读取文件"))
+                {
+                    result.report.unreadable += 1;
+                }
+                result
+                    .report
+                    .issue(p, "invalid", task.error.clone().unwrap_or_default());
+            }
+            result.tasks.push(task);
         }
     }
     if s.output_mode.as_deref() == Some("directory") {
@@ -654,16 +698,23 @@ pub fn validate_output_directory(tasks: &[Task], directory: &str) -> Result<(), 
     if !destination.is_dir() {
         return Err("请选择文件夹作为输出目录".into());
     }
+    let mut checked_parents: HashSet<&Path> = HashSet::new();
+    let mut checked_roots: HashSet<&str> = HashSet::new();
     for task in tasks {
         let source = Path::new(&task.path).parent().ok_or("源目录无效")?;
-        let source = fs::canonicalize(source).map_err(|e| format!("无法验证源目录：{e}"))?;
-        let root_matches = task
-            .source_root
-            .as_ref()
-            .and_then(|root| fs::canonicalize(root).ok())
-            .is_some_and(|root| root == destination);
-        if source == destination || root_matches {
-            return Err(format!("输出目录不能是任意图片的源目录：{}。请选择其他目录，或使用直接覆盖原图 / 原目录增加后缀。", destination.display()));
+        if checked_parents.insert(source) {
+            let resolved =
+                fs::canonicalize(source).map_err(|e| format!("无法验证源目录：{e}"))?;
+            if resolved == destination {
+                return Err(format!("输出目录不能是任意图片的源目录：{}。请选择其他目录，或使用直接覆盖原图 / 原目录增加后缀。", destination.display()));
+            }
+        }
+        if let Some(root) = task.source_root.as_deref() {
+            if checked_roots.insert(root)
+                && fs::canonicalize(root).is_ok_and(|resolved| resolved == destination)
+            {
+                return Err(format!("输出目录不能是任意图片的源目录：{}。请选择其他目录，或使用直接覆盖原图 / 原目录增加后缀。", destination.display()));
+            }
         }
     }
     Ok(())

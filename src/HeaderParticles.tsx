@@ -27,11 +27,60 @@ export default function HeaderParticles() {
     let mouse: { x: number; y: number } | null = null;
     let width = 0;
     let height = 0;
+    let boundsLeft = 0;
+    let boundsTop = 0;
     let visible = true;
     let frame = 0;
     let previousTime = 0;
     let emission = 0;
     let pixelRatio = 1;
+
+    // Pre-render one canonical crystal + halo sprite to avoid creating hundreds of
+    // RadialGradients and stroking 18 path segments per particle on every frame.
+    const SPRITE_RADIUS = 8;
+    const SPRITE_HALO = SPRITE_RADIUS * 2.2;
+    const SPRITE_HALF = Math.ceil(SPRITE_HALO) + 2;
+    const SPRITE_SIZE = SPRITE_HALF * 2;
+    const sprite = document.createElement("canvas");
+    const spriteCtx = sprite.getContext("2d");
+
+    function buildSprite(dpr: number) {
+      if (!spriteCtx) return;
+      sprite.width = Math.round(SPRITE_SIZE * dpr);
+      sprite.height = Math.round(SPRITE_SIZE * dpr);
+      spriteCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      spriteCtx.clearRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
+      const cx = SPRITE_HALF;
+      const cy = SPRITE_HALF;
+      const halo = spriteCtx.createRadialGradient(cx, cy, 0, cx, cy, SPRITE_HALO);
+      halo.addColorStop(0, "rgba(105, 86, 207, 0.55)");
+      halo.addColorStop(0.35, "rgba(105, 86, 207, 0.22)");
+      halo.addColorStop(1, "rgba(105, 86, 207, 0)");
+      spriteCtx.fillStyle = halo;
+      spriteCtx.fillRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
+      spriteCtx.strokeStyle = "#6956cf";
+      spriteCtx.lineWidth = 0.85 * (SPRITE_RADIUS / 4.5);
+      spriteCtx.lineCap = "round";
+      spriteCtx.lineJoin = "round";
+      spriteCtx.beginPath();
+      for (let arm = 0; arm < 6; arm++) {
+        const angle = (arm * Math.PI) / 3;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        spriteCtx.moveTo(cx, cy);
+        spriteCtx.lineTo(cx + cos * SPRITE_RADIUS, cy + sin * SPRITE_RADIUS);
+        const branch = SPRITE_RADIUS * 0.58;
+        for (const side of [-1, 1]) {
+          const tipAngle = angle + (side * Math.PI) / 3;
+          spriteCtx.moveTo(cx + cos * branch, cy + sin * branch);
+          spriteCtx.lineTo(
+            cx + cos * branch + Math.cos(tipAngle) * SPRITE_RADIUS * 0.32,
+            cy + sin * branch + Math.sin(tipAngle) * SPRITE_RADIUS * 0.32,
+          );
+        }
+      }
+      spriteCtx.stroke();
+    }
 
     function reset() {
       cancelAnimationFrame(frame);
@@ -43,15 +92,23 @@ export default function HeaderParticles() {
       context!.clearRect(0, 0, width, height);
     }
 
+    function updateBounds() {
+      const bounds = container!.getBoundingClientRect();
+      boundsLeft = bounds.left;
+      boundsTop = bounds.top;
+      return bounds;
+    }
+
     function resize() {
       reset();
-      const bounds = container!.getBoundingClientRect();
+      const bounds = updateBounds();
       width = bounds.width;
       height = bounds.height;
       pixelRatio = window.devicePixelRatio || 1;
       canvas!.width = Math.round(width * pixelRatio);
       canvas!.height = Math.round(height * pixelRatio);
       context!.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      buildSprite(pixelRatio);
     }
 
     function draw(time: number) {
@@ -82,67 +139,39 @@ export default function HeaderParticles() {
         }
       }
       context!.clearRect(0, 0, width, height);
-      particles = particles.filter((particle) => {
+      let write = 0;
+      for (let i = 0; i < particles.length; i++) {
+        const particle = particles[i];
         particle.y += particle.speed * elapsed;
         particle.angle += particle.spin * elapsed;
-        if (particle.y > height + particle.radius) return false;
+        if (particle.y > height + particle.radius) continue;
+        particles[write++] = particle;
         const fade = Math.min(1, Math.max(0, (height - particle.y) / 16));
+        const scale = particle.radius / SPRITE_RADIUS;
+        const drawHalf = SPRITE_HALF * scale;
         context!.globalAlpha = particle.alpha * fade;
-
-        // A soft halo behind a six-armed crystal, visible against the ivory header.
-        const haloRadius = particle.radius * 2.2;
-        const halo = context!.createRadialGradient(
-          particle.x,
-          particle.y,
-          0,
-          particle.x,
-          particle.y,
-          haloRadius,
+        const cos = Math.cos(particle.angle) * pixelRatio;
+        const sin = Math.sin(particle.angle) * pixelRatio;
+        context!.setTransform(
+          cos,
+          sin,
+          -sin,
+          cos,
+          particle.x * pixelRatio,
+          particle.y * pixelRatio,
         );
-        halo.addColorStop(0, "rgba(105, 86, 207, 0.55)");
-        halo.addColorStop(0.35, "rgba(105, 86, 207, 0.22)");
-        halo.addColorStop(1, "rgba(105, 86, 207, 0)");
-        context!.fillStyle = halo;
-        context!.fillRect(
-          particle.x - haloRadius,
-          particle.y - haloRadius,
-          haloRadius * 2,
-          haloRadius * 2,
-        );
-        context!.save();
-        context!.translate(particle.x, particle.y);
-        context!.rotate(particle.angle);
-        context!.strokeStyle = "#6956cf";
-        context!.lineWidth = 0.85;
-        context!.lineCap = "round";
-        context!.lineJoin = "round";
-        context!.beginPath();
-        for (let arm = 0; arm < 6; arm++) {
-          const angle = (arm * Math.PI) / 3;
-          const cos = Math.cos(angle);
-          const sin = Math.sin(angle);
-          const radius = particle.radius;
-          context!.moveTo(0, 0);
-          context!.lineTo(cos * radius, sin * radius);
-          const branch = radius * 0.58;
-          for (const side of [-1, 1]) {
-            const tipAngle = angle + (side * Math.PI) / 3;
-            context!.moveTo(cos * branch, sin * branch);
-            context!.lineTo(
-              cos * branch + Math.cos(tipAngle) * radius * 0.32,
-              sin * branch + Math.sin(tipAngle) * radius * 0.32,
-            );
-          }
-        }
-        context!.stroke();
-        context!.restore();
-        return true;
-      });
+        context!.drawImage(sprite, -drawHalf, -drawHalf, drawHalf * 2, drawHalf * 2);
+      }
+      particles.length = write;
+      context!.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
       context!.globalAlpha = 1;
       if (mouse || particles.length) frame = requestAnimationFrame(draw);
       else previousTime = 0;
     }
 
+    function enter() {
+      updateBounds();
+    }
     function move(event: PointerEvent) {
       if (
         event.pointerType === "touch" ||
@@ -152,8 +181,7 @@ export default function HeaderParticles() {
       )
         return;
       if (pixelRatio !== window.devicePixelRatio) resize();
-      const bounds = container!.getBoundingClientRect();
-      mouse = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+      mouse = { x: event.clientX - boundsLeft, y: event.clientY - boundsTop };
       if (!frame && width && height) frame = requestAnimationFrame(draw);
     }
     function leave() {
@@ -169,6 +197,7 @@ export default function HeaderParticles() {
     resize();
     resizeObserver.observe(container);
     intersectionObserver.observe(container);
+    container.addEventListener("pointerenter", enter);
     container.addEventListener("pointermove", move);
     container.addEventListener("pointerleave", leave);
     container.addEventListener("pointercancel", leave);
@@ -179,6 +208,7 @@ export default function HeaderParticles() {
       reset();
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
+      container.removeEventListener("pointerenter", enter);
       container.removeEventListener("pointermove", move);
       container.removeEventListener("pointerleave", leave);
       container.removeEventListener("pointercancel", leave);

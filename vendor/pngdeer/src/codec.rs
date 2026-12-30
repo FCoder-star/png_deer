@@ -71,16 +71,23 @@ fn pack(palette: &[RGBA], indices: &[u8], w: usize) -> (Vec<RGBA>, u8, Vec<Vec<u
         _ => 8,
     };
     let per_byte = 8 / depth;
-    let rows: Vec<Vec<u8>> = indices
-        .chunks_exact(w)
-        .map(|line| {
-            let mut row = vec![0u8; w.div_ceil(per_byte)];
-            for (x, &i) in line.iter().enumerate() {
-                row[x / per_byte] |= renumber[i as usize] << (8 - depth * (1 + x % per_byte));
-            }
-            row
-        })
-        .collect();
+    let rows: Vec<Vec<u8>> = if depth == 8 {
+        indices
+            .chunks_exact(w)
+            .map(|line| line.iter().map(|&i| renumber[i as usize]).collect())
+            .collect()
+    } else {
+        indices
+            .chunks_exact(w)
+            .map(|line| {
+                let mut row = vec![0u8; w.div_ceil(per_byte)];
+                for (x, &i) in line.iter().enumerate() {
+                    row[x / per_byte] |= renumber[i as usize] << (8 - depth * (1 + x % per_byte));
+                }
+                row
+            })
+            .collect()
+    };
     (palette, depth as u8, rows)
 }
 
@@ -196,27 +203,50 @@ enum Strategy {
 /// recompressed by `optimize` anyway.
 fn best_idat(rows: &[Vec<u8>], bpp: usize) -> Vec<u8> {
     let strategies = [Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(4), Strategy::Adaptive];
-    strategies.into_iter().map(|s| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4)).min_by_key(|idat| idat.len()).unwrap()
+    let candidates: Vec<Vec<u8>> = {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            strategies.par_iter().map(|&s| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4)).collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            strategies.into_iter().map(|s| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4)).collect()
+        }
+    };
+    candidates.into_iter().min_by_key(|idat| idat.len()).unwrap()
 }
 
 fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy) -> Vec<u8> {
+    let row_len = rows.first().map_or(0, |r| r.len());
     let mut out = Vec::with_capacity(rows.iter().map(|r| r.len() + 1).sum());
-    let zero = vec![0u8; rows.first().map_or(0, |r| r.len())];
-    let mut candidate = Vec::new();
+    let zero = vec![0u8; row_len];
+    let mut candidate = Vec::with_capacity(row_len);
+    let mut best_buf = Vec::with_capacity(row_len);
     for (y, row) in rows.iter().enumerate() {
         let prev = if y == 0 { &zero } else { &rows[y - 1] };
-        let kind = match strategy {
-            Strategy::Fixed(k) => k,
-            Strategy::Adaptive => (0..5u8)
-                .min_by_key(|&k| {
+        match strategy {
+            Strategy::Fixed(k) => {
+                apply(k, row, prev, bpp, &mut candidate);
+                out.push(k);
+                out.extend_from_slice(&candidate);
+            }
+            Strategy::Adaptive => {
+                let mut best_kind = 0u8;
+                let mut best_score = u64::MAX;
+                for k in 0..5u8 {
                     apply(k, row, prev, bpp, &mut candidate);
-                    candidate.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>()
-                })
-                .unwrap(),
-        };
-        apply(kind, row, prev, bpp, &mut candidate);
-        out.push(kind);
-        out.extend_from_slice(&candidate);
+                    let score = candidate.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>();
+                    if score < best_score {
+                        best_score = score;
+                        best_kind = k;
+                        std::mem::swap(&mut best_buf, &mut candidate);
+                    }
+                }
+                out.push(best_kind);
+                out.extend_from_slice(&best_buf);
+            }
+        }
     }
     out
 }

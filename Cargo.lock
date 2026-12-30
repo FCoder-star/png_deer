@@ -2766,6 +2766,7 @@ dependencies = [
  "png",
  "rayon",
  "rgb",
+ "rustc-hash",
 ]
 
 [[package]]

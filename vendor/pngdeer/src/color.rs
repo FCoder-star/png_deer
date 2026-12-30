@@ -112,6 +112,7 @@ pub fn to_rgba(c: Color) -> RGBA {
     RGBA::new(channel(0), channel(1), channel(2), alpha as u8)
 }
 
+#[inline(always)]
 pub fn distance(p: &Color, q: &Color) -> f32 {
     let mut d = 0.0;
     for k in 0..DIM {
@@ -121,14 +122,51 @@ pub fn distance(p: &Color, q: &Color) -> f32 {
 }
 
 /// Half the coordinate sum: |key difference|² / 3 is a lower bound on the distance.
+#[inline(always)]
 fn key(c: &Color) -> f32 {
     c.iter().sum::<f32>() * 0.5
 }
 
-/// `distance(p, q)` if it is below `limit`: the same sum in the same order, abandoned halfway (one
-/// background's three coordinates) when that part alone reaches the limit. The terms are never
-/// negative, so the partial sum only grows.
-fn distance_below(p: &Color, q: &Color, limit: f32) -> Option<f32> {
+/// `distance(p, q)` if it is at most `limit`: the same sum in the same order, abandoned halfway
+/// when that part alone exceeds `limit`.
+#[inline(always)]
+fn distance_le_full(p: &Color, q: &Color, limit: f32) -> Option<f32> {
+    let mut d = 0.0;
+    for k in 0..3 {
+        d += (p[k] - q[k]) * (p[k] - q[k]);
+    }
+    if d * 0.5 > limit {
+        return None;
+    }
+    for k in 3..DIM {
+        d += (p[k] - q[k]) * (p[k] - q[k]);
+    }
+    let d = d * 0.5;
+    (d <= limit).then_some(d)
+}
+
+/// Exact `distance(p, q)` for opaque colors (`p[0..3] == p[3..6]` and `q[0..3] == q[3..6]`),
+/// rejecting early after 3 channels while reproducing the identical 6-term f32 sum on candidates.
+#[inline(always)]
+fn distance_le_opaque(p: &Color, q: &[f32; 3], limit: f32) -> Option<f32> {
+    let d0 = p[0] - q[0];
+    let d1 = p[1] - q[1];
+    let d2 = p[2] - q[2];
+    let s0 = d0 * d0;
+    let s1 = d1 * d1;
+    let s2 = d2 * d2;
+    let half = ((0.0f32 + s0) + s1) + s2;
+    if half > limit * 1.0001 + 1e-6 {
+        return None;
+    }
+    let d = (((half + s0) + s1) + s2) * 0.5;
+    (d <= limit).then_some(d)
+}
+
+/// `distance(p, q)` if it is strictly below `limit`, abandoned halfway when the first 3 channels
+/// already reach `limit`.
+#[inline(always)]
+fn distance_below_full(p: &Color, q: &Color, limit: f32) -> Option<f32> {
     let mut d = 0.0;
     for k in 0..3 {
         d += (p[k] - q[k]) * (p[k] - q[k]);
@@ -143,9 +181,40 @@ fn distance_below(p: &Color, q: &Color, limit: f32) -> Option<f32> {
     (d < limit).then_some(d)
 }
 
-/// Exact nearest palette entry, searched outward from the closest key.
+/// Exact `distance(p, q) < limit` for opaque colors (`p[0..3] == p[3..6]` and `q[0..3] == q[3..6]`).
+#[inline(always)]
+fn distance_below_opaque(p: &Color, q: &[f32; 3], limit: f32) -> Option<f32> {
+    let d0 = p[0] - q[0];
+    let d1 = p[1] - q[1];
+    let d2 = p[2] - q[2];
+    let s0 = d0 * d0;
+    let s1 = d1 * d1;
+    let s2 = d2 * d2;
+    let half = ((0.0f32 + s0) + s1) + s2;
+    if half > limit * 1.0001 + 1e-6 {
+        return None;
+    }
+    let d = (((half + s0) + s1) + s2) * 0.5;
+    (d < limit).then_some(d)
+}
+
+/// Visit order of `pos` in an outward key scan starting from `start` (`start-1, start, start-2,
+/// start+1, ...`), used solely to break exact distance ties identically to the outward scan.
+#[inline(always)]
+fn outward_rank(pos: usize, start: usize) -> usize {
+    if pos < start {
+        (start - 1 - pos) << 1
+    } else {
+        ((pos - start) << 1) | 1
+    }
+}
+
+/// Exact nearest palette entry: triangle-inequality neighbor walk (Orchard's search) when a hint
+/// is available, and L1-resident outward key scan with opaque 3D fast-reject otherwise.
 pub struct Nearest {
     colors: Vec<Color>,
+    colors3: Vec<[f32; 3]>,
+    opaque: bool,
     keys: Vec<f32>,
     order: Vec<u8>,
     /// position in `colors` of each palette index
@@ -153,64 +222,197 @@ pub struct Nearest {
     /// By position: within this distance of the entry, no other entry is as close (half the gap to
     /// its nearest neighbour, less a margin far wider than f32 rounding).
     alone: Vec<f32>,
+    /// Per-position sorted neighbor tables (`stride = len - 1` entries per row): conservative lower
+    /// bound on Euclidean 6D distance `|colors[p] - colors[q]|` and neighbor position `q`.
+    stride: usize,
+    nbr_dist: Vec<f32>,
+    nbr_pos: Vec<u8>,
 }
 
 impl Nearest {
     pub fn new(palette: &[Color]) -> Self {
-        let mut order: Vec<u8> = (0..palette.len() as u16).map(|i| i as u8).collect();
+        let len = palette.len();
+        let mut order: Vec<u8> = (0..len as u16).map(|i| i as u8).collect();
         order.sort_by(|&a, &b| key(&palette[a as usize]).total_cmp(&key(&palette[b as usize])));
         let colors: Vec<Color> = order.iter().map(|&i| palette[i as usize]).collect();
-        let mut position = vec![0; palette.len()];
+        let opaque = colors.iter().all(|c| c[0] == c[3] && c[1] == c[4] && c[2] == c[5]);
+        let colors3: Vec<[f32; 3]> = if opaque { colors.iter().map(|c| [c[0], c[1], c[2]]).collect() } else { Vec::new() };
+        let mut position = vec![0; len];
         for (p, &i) in order.iter().enumerate() {
             position[i as usize] = p;
         }
-        // squared gaps in f64, from the f32 coordinates exactly
-        let gap = |p: &Color, q: &Color| (0..DIM).map(|k| (p[k] as f64 - q[k] as f64).powi(2)).sum::<f64>();
-        let alone = (0..colors.len())
-            .map(|p| {
-                let nearest = (0..colors.len()).filter(|&q| q != p).map(|q| gap(&colors[p], &colors[q])).fold(f64::MAX, f64::min);
+        // Symmetric pairwise squared gaps in f64, from the f32 coordinates exactly.
+        let stride = len.saturating_sub(1);
+        let mut rows: Vec<Vec<(f64, u8)>> = (0..len).map(|_| Vec::with_capacity(stride)).collect();
+        for p in 0..len {
+            let cp = colors[p];
+            for q in (p + 1)..len {
+                let cq = colors[q];
+                let mut g = 0.0f64;
+                for k in 0..DIM {
+                    let dk = cp[k] as f64 - cq[k] as f64;
+                    g += dk * dk;
+                }
+                rows[p].push((g, q as u8));
+                rows[q].push((g, p as u8));
+            }
+        }
+        let mut alone = vec![0.0f32; len];
+        let mut nbr_dist = Vec::with_capacity(len * stride);
+        let mut nbr_pos = Vec::with_capacity(len * stride);
+        for (p, row) in rows.iter_mut().enumerate() {
+            row.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(&(nearest, _)) = row.first() {
                 // a color c with |c - entry| <= |gap| / 2 · (1 - 1e-3) is at least that much further
                 // from every other entry (triangle inequality), in distance's half-squared units
-                if nearest == f64::MAX {
-                    0.0
-                } else {
-                    (nearest / 8.0 * (1.0 - 1e-3)) as f32
-                }
-            })
-            .collect();
-        Nearest { keys: colors.iter().map(key).collect(), colors, order, position, alone }
+                alone[p] = (nearest / 8.0 * (1.0 - 1e-3)) as f32;
+            }
+            for &(g, q) in row.iter() {
+                nbr_dist.push((g.sqrt() * (1.0 - 1e-4)) as f32);
+                nbr_pos.push(q);
+            }
+        }
+        Nearest { keys: colors.iter().map(key).collect(), colors, colors3, opaque, order, position, alone, stride, nbr_dist, nbr_pos }
     }
 
     /// Palette index and distance; `hint` (a likely answer, e.g. the neighbour's) only speeds it up.
     /// On a tie the hint wins, then the entry the outward search reaches first.
+    #[inline]
     pub fn find(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {
-        let k = key(c);
-        let (mut best, mut dist) = match hint {
-            Some(i) => {
-                let p = self.position[i as usize];
-                let d = distance(c, &self.colors[p]);
-                if d <= self.alone[p] {
-                    return (i, d); // nothing else is as close, let alone closer
-                }
-                (p, d)
-            }
-            None => (0, f32::MAX),
+        let len = self.colors.len();
+        if len == 1 {
+            return (self.order[0], distance(c, &self.colors[0]));
+        }
+        let opaque_query = self.opaque && c[0] == c[3] && c[1] == c[4] && c[2] == c[5];
+        let Some(i) = hint else {
+            return self.find_outward(c, opaque_query);
         };
+        let p = self.position[i as usize];
+        let d = distance(c, &self.colors[p]);
+        if d <= self.alone[p] || d == 0.0 {
+            return (i, d);
+        }
+        let mut center = p;
+        let mut best = p;
+        let mut best_dist = d;
+        let mut best_is_hint = true;
+        let mut start_cache: Option<usize> = None;
+        let mut r_center = (2.0 * best_dist).sqrt();
+        let mut r_best = r_center;
+        let mut re_centers = 0u8;
+        let stride = self.stride;
+        'search: loop {
+            let row_start = center * stride;
+            let dists = &self.nbr_dist[row_start..row_start + stride];
+            let positions = &self.nbr_pos[row_start..row_start + stride];
+            let mut r_limit = (r_center + r_best) * 1.0005 + 1e-5;
+            for (&nb_dist, &q_u8) in dists.iter().zip(positions.iter()) {
+                if nb_dist > r_limit {
+                    break;
+                }
+                let q = q_u8 as usize;
+                let cand = if opaque_query {
+                    distance_le_opaque(c, &self.colors3[q], best_dist)
+                } else {
+                    distance_le_full(c, &self.colors[q], best_dist)
+                };
+                if let Some(d) = cand {
+                    if d < best_dist {
+                        best = q;
+                        best_dist = d;
+                        best_is_hint = false;
+                        if d <= self.alone[q] && self.alone[q] > 0.0 {
+                            return (self.order[q], d);
+                        }
+                        r_best = (2.0 * d).sqrt();
+                        if re_centers < 2 && r_best < r_center * 0.5 {
+                            center = q;
+                            r_center = r_best;
+                            re_centers += 1;
+                            continue 'search;
+                        }
+                        r_limit = (r_center + r_best) * 1.0005 + 1e-5;
+                    } else if !best_is_hint {
+                        let start = *start_cache.get_or_insert_with(|| {
+                            let k = key(c);
+                            self.keys.partition_point(|&e| e < k)
+                        });
+                        if outward_rank(q, start) < outward_rank(best, start) {
+                            best = q;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        (self.order[best], best_dist)
+    }
+
+    #[inline]
+    fn find_outward(&self, c: &Color, opaque_query: bool) -> (u8, f32) {
+        let k = key(c);
         let start = self.keys.partition_point(|&e| e < k);
         let (mut lo, mut hi) = (start, start);
-        loop {
-            let below = lo > 0 && (k - self.keys[lo - 1]).powi(2) < 3.0 * dist;
-            let above = hi < self.keys.len() && (self.keys[hi] - k).powi(2) < 3.0 * dist;
-            if !below && !above {
-                break;
-            }
-            for p in [below.then(|| lo - 1), above.then_some(hi)].into_iter().flatten() {
-                if let Some(d) = distance_below(c, &self.colors[p], dist) {
-                    (best, dist) = (p, d);
+        let len = self.keys.len();
+        let (mut best, mut dist) = (0usize, f32::MAX);
+        if opaque_query {
+            loop {
+                let bound = 3.0 * dist;
+                let below = lo > 0 && {
+                    let dk = k - self.keys[lo - 1];
+                    dk * dk < bound
+                };
+                let above = hi < len && {
+                    let dk = self.keys[hi] - k;
+                    dk * dk < bound
+                };
+                if !below && !above {
+                    break;
+                }
+                if below {
+                    let p = lo - 1;
+                    if let Some(d) = distance_below_opaque(c, &self.colors3[p], dist) {
+                        (best, dist) = (p, d);
+                    }
+                    lo = p;
+                }
+                if above {
+                    let p = hi;
+                    if let Some(d) = distance_below_opaque(c, &self.colors3[p], dist) {
+                        (best, dist) = (p, d);
+                    }
+                    hi = p + 1;
                 }
             }
-            lo -= below as usize;
-            hi += above as usize;
+        } else {
+            loop {
+                let bound = 3.0 * dist;
+                let below = lo > 0 && {
+                    let dk = k - self.keys[lo - 1];
+                    dk * dk < bound
+                };
+                let above = hi < len && {
+                    let dk = self.keys[hi] - k;
+                    dk * dk < bound
+                };
+                if !below && !above {
+                    break;
+                }
+                if below {
+                    let p = lo - 1;
+                    if let Some(d) = distance_below_full(c, &self.colors[p], dist) {
+                        (best, dist) = (p, d);
+                    }
+                    lo = p;
+                }
+                if above {
+                    let p = hi;
+                    if let Some(d) = distance_below_full(c, &self.colors[p], dist) {
+                        (best, dist) = (p, d);
+                    }
+                    hi = p + 1;
+                }
+            }
         }
         (self.order[best], dist)
     }

@@ -151,6 +151,11 @@ fn publish(app: &tauri::AppHandle, queue: &mut Queue) {
     let _ = app.emit("queue-update", queue.snapshot());
 }
 
+fn publish_meta(app: &tauri::AppHandle, queue: &mut Queue) {
+    queue.revision += 1;
+    let _ = app.emit("queue-meta", queue.meta());
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSettings {
@@ -231,7 +236,7 @@ async fn import_paths(
         }
         q.scanning = true;
         state.cancel_scan.store(false, Ordering::Release);
-        publish(&app, &mut q);
+        publish_meta(&app, &mut q);
     }
     let cancel = state.cancel_scan.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -243,11 +248,11 @@ async fn import_paths(
     let mut scanned = match result {
         Ok(Ok(tasks)) => tasks,
         Ok(Err(e)) => {
-            publish(&app, &mut q);
+            publish_meta(&app, &mut q);
             return Err(e);
         }
         Err(e) => {
-            publish(&app, &mut q);
+            publish_meta(&app, &mut q);
             return Err(format!("扫描失败：{e}"));
         }
     };
@@ -288,7 +293,7 @@ fn start_queue(
             return Err(format!("CONFIRM_OVERWRITE:{count}"));
         }
         q.start(settings)?;
-        publish(&app, &mut q);
+        publish_meta(&app, &mut q);
         q.waiting_count()
     };
     let queue = state.queue.clone();
@@ -335,7 +340,7 @@ fn start_queue(
                             }
                             ClaimOutcome::Done => {
                                 if was_running {
-                                    publish(app, &mut q);
+                                    publish_meta(app, &mut q);
                                     queue_notify.notify_all();
                                 }
                                 None
@@ -356,10 +361,9 @@ fn start_queue(
                     .unwrap_or_else(|_| Err("压缩核心遇到异常，该文件处理失败".into()));
                     if let Ok(mut q) = queue.lock() {
                         let finished_queue = q.finish_and_release(task_index, is_png, cost, result);
+                        delta(app, &mut q, [task_index]);
                         if finished_queue {
-                            publish(app, &mut q);
-                        } else {
-                            delta(app, &mut q, [task_index]);
+                            publish_meta(app, &mut q);
                         }
                         queue_notify.notify_all();
                     }
@@ -380,7 +384,7 @@ fn pause_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<
     let mut q = lock(&state)?;
     if q.running && !q.stopping {
         q.paused = !q.paused;
-        publish(&app, &mut q);
+        publish_meta(&app, &mut q);
         state.queue_notify.notify_all();
     }
     Ok(())
@@ -395,11 +399,12 @@ fn requeue(
     if q.running || q.scanning {
         return Err("请等待队列空闲".into());
     }
-    let t = q
+    let idx = q
         .tasks
-        .iter_mut()
-        .find(|t| t.id == id)
+        .iter()
+        .position(|t| t.id == id)
         .ok_or("任务不存在")?;
+    let t = &mut q.tasks[idx];
     if t.output_path.as_ref() == Some(&t.path) || t.status == "skipped" {
         return Err("请重新导入原图".into());
     }
@@ -412,7 +417,7 @@ fn requeue(
     t.elapsed_ms = None;
     t.output_bit_depth = None;
     q.frozen.remove(&id);
-    publish(&app, &mut q);
+    delta(&app, &mut q, [idx]);
     Ok(())
 }
 #[tauri::command]
@@ -421,7 +426,7 @@ fn stop_queue(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(
     if q.running {
         q.stopping = true;
     }
-    publish(&app, &mut q);
+    publish_meta(&app, &mut q);
     state.queue_notify.notify_all();
     Ok(())
 }
@@ -483,7 +488,7 @@ fn save_settings(
     persist_settings(&state.config, &settings)?;
     let mut q = lock(&state)?;
     q.settings = settings;
-    publish(&app, &mut q);
+    publish_meta(&app, &mut q);
     Ok(())
 }
 

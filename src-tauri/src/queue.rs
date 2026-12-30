@@ -14,6 +14,17 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueMeta {
+    pub running: bool,
+    pub stopping: bool,
+    pub paused: bool,
+    pub scanning: bool,
+    pub settings: Settings,
+    pub revision: u64,
+}
+
 pub fn task_memory_cost(t: &Task) -> u64 {
     let pixels = u64::from(t.width) * u64::from(t.height);
     match t.format.as_deref() {
@@ -79,6 +90,16 @@ impl Queue {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             tasks: self.tasks.clone(),
+            running: self.running,
+            stopping: self.stopping,
+            paused: self.paused,
+            scanning: self.scanning,
+            settings: self.settings.clone(),
+            revision: self.revision,
+        }
+    }
+    pub fn meta(&self) -> QueueMeta {
+        QueueMeta {
             running: self.running,
             stopping: self.stopping,
             paused: self.paused,
@@ -604,5 +625,30 @@ mod tests {
         assert!(!q.paused);
         assert!(!q.stopping);
         assert_eq!(q.tasks[2].status, "waiting");
+    }
+
+    #[test]
+    fn meta_reflects_state_and_revision() {
+        let mut q = Queue::new(Settings::default());
+        q.import(vec![task("a")]);
+        q.scanning = true;
+        q.revision += 1;
+        let meta = q.meta();
+        assert_eq!(meta.revision, q.revision);
+        assert!(meta.scanning);
+        assert!(!meta.running);
+        assert!(!meta.paused);
+        assert!(!meta.stopping);
+        assert_eq!(meta.settings.suffix, q.settings.suffix);
+
+        q.scanning = false;
+        q.start(Settings::default()).unwrap();
+        q.paused = true;
+        q.revision += 1;
+        let meta2 = q.meta();
+        assert!(meta2.revision > meta.revision);
+        assert!(!meta2.scanning);
+        assert!(meta2.running);
+        assert!(meta2.paused);
     }
 }

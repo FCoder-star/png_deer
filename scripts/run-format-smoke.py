@@ -17,8 +17,18 @@ if outputs.exists() and any(outputs.iterdir()):
 outputs.mkdir(parents=True, exist_ok=True)
 command = [os.environ.get('CARGO', 'cargo'), 'run', '-p', 'pngdeer-desktop-core', '--example',
            'smoke', '--locked', '--offline', '--', str(inputs), str(outputs)]
-result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-(outputs / 'core-smoke.log').write_text(result.stdout)
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+result = subprocess.run(
+    command,
+    cwd=root,
+    text=True,
+    encoding='utf-8',
+    errors='replace',
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+)
+(outputs / 'core-smoke.log').write_text(result.stdout, encoding='utf-8')
 print(result.stdout, end='')
 if result.returncode:
     sys.exit(result.returncode)

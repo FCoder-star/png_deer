@@ -980,4 +980,3 @@ fn parallel_scan_preserves_deterministic_order_and_deduplicates() {
     assert!(validate_output_directory(&r1.tasks, &export.to_string_lossy()).is_ok());
     assert!(validate_output_directory(&r1.tasks, &sub_a.to_string_lossy()).is_err());
 }
-

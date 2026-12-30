@@ -64,7 +64,10 @@ def generate(output):
                     libjpeg=features.version_codec('jpg'), libwebp=features.version_module('webp'),
                     provenance='Procedural artwork from this script; no external or private image sources.',
                     fixtures=entries)
-    (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    (output / 'manifest.json').write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8',
+    )
     print(f'Generated {len(entries)} fixtures in {output}')
 
 

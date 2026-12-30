@@ -8,7 +8,7 @@ from PIL import Image, ImageChops
 
 
 def verify(inputs, outputs):
-    manifest = json.loads((inputs / 'manifest.json').read_text())
+    manifest = json.loads((inputs / 'manifest.json').read_text(encoding='utf-8'))
     checked = []
     for entry in manifest['fixtures']:
         source = inputs / entry['path']
@@ -37,7 +37,10 @@ def verify(inputs, outputs):
                                 orientation=after.getexif().get(274, 1),
                                 iccSha256=hashlib.sha256(after.info.get('icc_profile', b'')).hexdigest()))
     report = dict(passed=len(checked), sourceHashesUnchanged=len(manifest['fixtures']), files=checked)
-    (outputs / 'independent-verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    (outputs / 'independent-verification.json').write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8',
+    )
     print(f'Independent verification passed: {len(checked)} outputs, {len(manifest["fixtures"])} unchanged inputs')
 
 

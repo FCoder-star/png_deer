@@ -7,7 +7,7 @@ import sys
 from PIL import Image, ImageOps, ImageCms, ImageChops, ImageStat
 inputs, previews = map(Path, sys.argv[1:3])
 results = []
-for item in json.loads((inputs / 'manifest.json').read_text())['fixtures']:
+for item in json.loads((inputs / 'manifest.json').read_text(encoding='utf-8'))['fixtures']:
     if item['expected'] != 'compress':
         continue
     with Image.open(inputs / item['path']) as original:
@@ -30,5 +30,8 @@ for item in json.loads((inputs / 'manifest.json').read_text())['fixtures']:
         with Image.open(previews / (item['path'] + '.thumb.png')) as thumb:
             assert max(thumb.size) <= 96
         results.append(dict(source=item['path'], display=expected.size, maxChannelDifference=maximum, meanChannelDifference=mean))
-(previews / 'independent-preview-verification.json').write_text(json.dumps(results, ensure_ascii=False, indent=2)+'\n')
+(previews / 'independent-preview-verification.json').write_text(
+    json.dumps(results, ensure_ascii=False, indent=2) + '\n',
+    encoding='utf-8',
+)
 print(f'Independent preview direction/color check passed: {len(results)} full previews + thumbnails')

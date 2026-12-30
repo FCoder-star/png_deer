@@ -436,7 +436,10 @@ fn webp_header(data: &[u8], collect_metadata: bool) -> Result<(FormatInfo, Metad
         m,
     ))
 }
-fn parse_with_options(data: &[u8], collect_metadata: bool) -> Result<(FormatInfo, Metadata), String> {
+fn parse_with_options(
+    data: &[u8],
+    collect_metadata: bool,
+) -> Result<(FormatInfo, Metadata), String> {
     if data.len() as u64 > crate::MAX_INPUT_BYTES {
         return Err("文件超过 128 MiB 限制".into());
     }
@@ -530,7 +533,10 @@ fn decode_webp_rgba(
     Ok(pixels)
 }
 
-fn decode_jpeg_rgba(data: &[u8], scale_num: Option<u8>) -> Result<(Vec<[u8; 4]>, u32, u32), String> {
+fn decode_jpeg_rgba(
+    data: &[u8],
+    scale_num: Option<u8>,
+) -> Result<(Vec<[u8; 4]>, u32, u32), String> {
     jpeg_guard(|| {
         let mut decoder = mozjpeg::Decompress::with_err(strict_jpeg_errors())
             .from_mem(data)
@@ -700,7 +706,8 @@ pub fn compress(
         return Err("输入格式与任务格式不一致".into());
     }
     let pixels = decode(data, &parsed.info)?;
-    let (out, lossless) = encode_candidate(&parsed, jpeg_quality, webp_mode, webp_quality, &pixels)?;
+    let (out, lossless) =
+        encode_candidate(&parsed, jpeg_quality, webp_mode, webp_quality, &pixels)?;
     verify_encoded(&parsed, &out, &pixels, lossless)?;
     Ok(out)
 }
@@ -808,7 +815,11 @@ pub fn preview(data: &[u8], max_side: Option<u32>) -> Result<(Vec<u8>, u32, u32)
             target_raw_h,
         )
     } else {
-        (decode_webp_rgba(data, i.width, i.height, false)?, i.width, i.height)
+        (
+            decode_webp_rgba(data, i.width, i.height, false)?,
+            i.width,
+            i.height,
+        )
     };
     let mut display = if i.orientation == 1 && src_w == w && src_h == h {
         pixels

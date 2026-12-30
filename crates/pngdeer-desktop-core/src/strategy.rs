@@ -55,14 +55,16 @@ pub(super) fn png(s: &mut Settings, image: &Bitmap) -> &'static str {
     png_with_alpha(s, image, true)
 }
 
-pub(super) fn png_with_alpha(s: &mut Settings, image: &Bitmap, may_have_alpha: bool) -> &'static str {
+pub(super) fn png_with_alpha(
+    s: &mut Settings,
+    image: &Bitmap,
+    may_have_alpha: bool,
+) -> &'static str {
     let d = Detail::measure(image.width, image.pixels.len(), |i| {
         let p = image.pixels[i];
         [p.r, p.g, p.b, p.a]
     });
-    if s.size_kb.is_none()
-        && may_have_alpha
-        && (d.alpha || image.pixels.iter().any(|p| p.a < 255))
+    if s.size_kb.is_none() && may_have_alpha && (d.alpha || image.pixels.iter().any(|p| p.a < 255))
     {
         s.speed = "lossless".into();
         "透明无损"

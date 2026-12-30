@@ -522,41 +522,57 @@ mod tests {
         jpg1.format = Some("jpeg".into());
         let mut webp1 = task("w1");
         webp1.format = Some("webp".into());
-        q.import(vec![
-            task("p1"),
-            task("p2"),
-            task("p3"),
-            jpg1,
-            webp1,
-        ]);
+        q.import(vec![task("p1"), task("p2"), task("p3"), jpg1, webp1]);
         q.start(Settings::default()).unwrap();
 
         // max_workers=4, max_png=2: claims p1, p2, then skips p3 to backfill j1 and w1!
         let c1 = q.claim_one(4, 2, u64::MAX);
-        let ClaimOutcome::Task { index: i1, task: t1, is_png: ip1, cost: cost1, .. } = c1 else {
+        let ClaimOutcome::Task {
+            index: i1,
+            task: t1,
+            is_png: ip1,
+            cost: cost1,
+            ..
+        } = c1
+        else {
             panic!("expected p1");
         };
         assert_eq!(t1.id, "p1");
         assert!(ip1);
 
-        let ClaimOutcome::Task { index: i2, task: t2, is_png: ip2, cost: cost2, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i2,
+            task: t2,
+            is_png: ip2,
+            cost: cost2,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected p2");
         };
         assert_eq!(t2.id, "p2");
         assert!(ip2);
 
-        let ClaimOutcome::Task { index: i3, task: t3, is_png: ip3, cost: cost3, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i3,
+            task: t3,
+            is_png: ip3,
+            cost: cost3,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected j1 backfill while PNG slots full");
         };
         assert_eq!(t3.id, "j1");
         assert!(!ip3);
 
-        let ClaimOutcome::Task { index: i4, task: t4, is_png: ip4, cost: cost4, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i4,
+            task: t4,
+            is_png: ip4,
+            cost: cost4,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected w1 backfill");
         };
@@ -572,8 +588,13 @@ mod tests {
 
         // Finishing p1 immediately unlocks p3 without waiting for p2 or w1 (no batch barrier!).
         assert!(!q.finish_and_release(i1, ip1, cost1, Ok(t1)));
-        let ClaimOutcome::Task { index: i5, task: t5, is_png: ip5, cost: cost5, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i5,
+            task: t5,
+            is_png: ip5,
+            cost: cost5,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected p3 once a PNG slot freed");
         };
@@ -599,8 +620,13 @@ mod tests {
         q.import(vec![task("a"), big, task("c")]);
         q.start(Settings::default()).unwrap();
 
-        let ClaimOutcome::Task { index: i1, task: t1, is_png: ip1, cost: cost1, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i1,
+            task: t1,
+            is_png: ip1,
+            cost: cost1,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected a");
         };
@@ -609,8 +635,13 @@ mod tests {
 
         // Once a completes, big is admitted immediately as the lone active task.
         assert!(!q.finish_and_release(i1, ip1, cost1, Ok(t1)));
-        let ClaimOutcome::Task { index: i2, task: t2, is_png: ip2, cost: cost2, .. } =
-            q.claim_one(4, 2, u64::MAX)
+        let ClaimOutcome::Task {
+            index: i2,
+            task: t2,
+            is_png: ip2,
+            cost: cost2,
+            ..
+        } = q.claim_one(4, 2, u64::MAX)
         else {
             panic!("expected big after a released memory");
         };

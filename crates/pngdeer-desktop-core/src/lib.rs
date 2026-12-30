@@ -536,8 +536,9 @@ pub fn scan_report(
                 .collect()
         } else {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Task>>> =
-                (0..chunk.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let slots: Vec<std::sync::Mutex<Option<Task>>> = (0..chunk.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
             let active_workers = workers.min(chunk.len());
             std::thread::scope(|scope| {
                 for _ in 0..active_workers {
@@ -703,8 +704,7 @@ pub fn validate_output_directory(tasks: &[Task], directory: &str) -> Result<(), 
     for task in tasks {
         let source = Path::new(&task.path).parent().ok_or("源目录无效")?;
         if checked_parents.insert(source) {
-            let resolved =
-                fs::canonicalize(source).map_err(|e| format!("无法验证源目录：{e}"))?;
+            let resolved = fs::canonicalize(source).map_err(|e| format!("无法验证源目录：{e}"))?;
             if resolved == destination {
                 return Err(format!("输出目录不能是任意图片的源目录：{}。请选择其他目录，或使用直接覆盖原图 / 原目录增加后缀。", destination.display()));
             }
@@ -1114,8 +1114,7 @@ pub fn process_indexed(
             )?
         } else {
             let oh = inspect_image(out)?;
-            let decoded =
-                pngdeer::codec::decode(out).map_err(|e| format!("输出验证失败：{e}"))?;
+            let decoded = pngdeer::codec::decode(out).map_err(|e| format!("输出验证失败：{e}"))?;
             if decoded.width != header.width as usize || decoded.height != header.height as usize {
                 return Err("输出尺寸与原图不一致".into());
             }

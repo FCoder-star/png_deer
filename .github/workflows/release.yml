@@ -79,7 +79,10 @@ jobs:
           test -n "$APP_PATH"
           STAGE=$(mktemp -d)
           trap 'rm -rf "$STAGE"' EXIT
-          cp -R "$APP_PATH" "$STAGE/"
+          APP_NAME=$(basename "$APP_PATH")
+          cp -R "$APP_PATH" "$STAGE/$APP_NAME"
+          codesign --force --deep --sign - "$STAGE/$APP_NAME"
+          codesign --verify --deep --strict "$STAGE/$APP_NAME"
           ln -s /Applications "$STAGE/Applications"
           hdiutil create \
             -volname "PNGDeer Desktop" \

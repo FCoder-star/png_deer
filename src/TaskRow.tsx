@@ -3,6 +3,7 @@ import Thumbnail from "./Thumbnail";
 import Icon from "./Icon";
 import {
   bytes,
+  originalHint,
   outcomeNames,
   statusNames,
   formatNames,
@@ -26,6 +27,7 @@ export default memo(function TaskRow({
   setPreview: (task: Task) => void;
   command: (name: string, args?: Record<string, unknown>) => Promise<boolean>;
 }) {
+  const hint = originalHint(task);
   return (
     <div
       className={`task-row ${selected ? "selected" : ""}`}
@@ -78,7 +80,14 @@ export default memo(function TaskRow({
           "—"
         )}
       </span>
-      <span className="strategy-cell" title={task.strategy ?? undefined}>
+      <span
+        className="strategy-cell"
+        title={
+          hint
+            ? `${task.strategy ? `${task.strategy} · ` : ""}${hint.detail}`
+            : (task.strategy ?? undefined)
+        }
+      >
         {task.strategy ??
           {
             waiting: "待分析",
@@ -90,7 +99,7 @@ export default memo(function TaskRow({
       </span>
       <span
         className={`task-status ${task.status} ${task.outcome === "miss" ? "warning" : ""}`}
-        title={task.error || ""}
+        title={task.error || hint?.detail || ""}
       >
         <span
           className={task.status === "processing" ? "spinner" : "status-dot"}
@@ -102,7 +111,7 @@ export default memo(function TaskRow({
               ? "已转 8 位 · "
               : "") + (outcomeNames[task.outcome ?? "hit"] || "已完成")
           : statusNames[task.status]}
-        {task.error && <small>{task.error}</small>}
+        {task.error ? <small>{task.error}</small> : hint && <small>{hint.short}</small>}
       </span>
       <div className="row-actions">
         {task.outputPath && (

@@ -993,27 +993,33 @@ pub fn process_indexed(
         } else {
             None
         };
+        let palette_kind = bitmap.as_ref().map(strategy::classify_png_palette);
         let lossless = lossless
             || (s.speed == "smart"
                 && !s.fine_search
                 && s.target.is_none()
                 && s.size_kb.is_none()
-                && bitmap.as_ref().is_some_and(|image| {
-                    let mut colors = HashSet::with_capacity(257);
-                    let mut last = None;
-                    image.pixels.iter().all(|&pixel| {
-                        if last == Some(pixel) {
-                            return true;
-                        }
-                        last = Some(pixel);
-                        colors.insert(pixel);
-                        colors.len() <= 256
-                    })
-                }));
+                && matches!(palette_kind, Some(strategy::PaletteKind::FewOrFlat)));
         if lossless && !matches!(s.mode, Mode::Lossless) && s.speed != "lossless" {
             label = "少色无损".into()
         } else if let Some(image) = bitmap.as_ref().filter(|_| s.mode == Mode::Smart) {
             label = strategy::png_with_alpha(s, image, header.has_alpha).into();
+            if s.speed != "lossless"
+                && s.target.is_none()
+                && matches!(palette_kind, Some(strategy::PaletteKind::BusyIndexed))
+            {
+                s.target = Some(66.);
+                label = "索引优化".into();
+            }
+        } else if s.mode == Mode::Small
+            && matches!(palette_kind, Some(strategy::PaletteKind::BusyIndexed))
+        {
+            s.target = Some(58.);
+        } else if s.size_kb.is_some()
+            && s.target.is_none()
+            && matches!(palette_kind, Some(strategy::PaletteKind::BusyIndexed))
+        {
+            s.target = Some(66.);
         }
         let lossless = lossless || (png && s.speed == "lossless");
         let mut png_target = s.target;

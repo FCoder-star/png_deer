@@ -982,3 +982,74 @@ fn parallel_scan_preserves_deterministic_order_and_deduplicates() {
     assert!(validate_output_directory(&r1.tasks, &export.to_string_lossy()).is_ok());
     assert!(validate_output_directory(&r1.tasks, &sub_a.to_string_lossy()).is_err());
 }
+
+#[test]
+fn busy_indexed_png8_classification_and_compression() {
+    let w = 260usize;
+    let h = 260usize;
+    // Flat 128-color stripes: >64 colors and >=65,536 px, but high flat ratio -> FewOrFlat
+    let flat_128 = pngdeer::codec::Bitmap {
+        width: w,
+        height: h,
+        pixels: (0..w * h)
+            .map(|i| {
+                let band = ((i / (w * 2)) % 128) as u8;
+                pngdeer::RGBA::new(band.wrapping_mul(2), band, 255 - band, 255)
+            })
+            .collect(),
+    };
+    assert_eq!(
+        strategy::classify_png_palette(&flat_128),
+        strategy::PaletteKind::FewOrFlat
+    );
+
+    // Busy 200-color dither-like pattern on 260x260 -> BusyIndexed
+    let mut palette = Vec::with_capacity(200);
+    for i in 0..200u32 {
+        palette.push(pngdeer::RGBA::new(
+            ((i * 37) % 256) as u8,
+            ((i * 73) % 256) as u8,
+            ((i * 131) % 256) as u8,
+            255,
+        ));
+    }
+    let busy_pixels: Vec<pngdeer::RGBA> = (0..w * h)
+        .map(|i| {
+            let x = i % w;
+            let y = i / w;
+            let idx = (x * 7 + y * 13 + ((x ^ y) % 19)) % palette.len();
+            palette[idx]
+        })
+        .collect();
+    let busy_bmp = pngdeer::codec::Bitmap {
+        width: w,
+        height: h,
+        pixels: busy_pixels.clone(),
+    };
+    assert_eq!(
+        strategy::classify_png_palette(&busy_bmp),
+        strategy::PaletteKind::BusyIndexed
+    );
+
+    // Real process check: busy PNG-8 should not be forced into 少色无损 in Smart mode,
+    // and Small mode should use the dedicated 58 target.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy_png8.png");
+    fs::write(&path, pngdeer::codec::encode_rgba(&busy_pixels, w, h)).unwrap();
+    let smart = Settings::default();
+    let task = scan(&[path.to_string_lossy().into()], &smart)
+        .unwrap()
+        .remove(0);
+    let done_smart = process(&task, &smart).unwrap();
+    assert_ne!(done_smart.strategy.as_deref(), Some("少色无损"));
+
+    let small = Settings {
+        mode: Mode::Small,
+        ..Default::default()
+    };
+    let done_small = process(&task, &small).unwrap();
+    assert!(matches!(
+        done_small.strategy.as_deref(),
+        Some("体积优先 58" | "PNG 无损")
+    ));
+}

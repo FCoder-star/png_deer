@@ -50,6 +50,47 @@ impl Detail {
     }
 }
 
+/// Minimum pixel count (256×256) before an indexed 65..=256-color busy PNG-8 is treated as a
+/// pre-quantized background/photo rather than a small icon or flat UI sprite.
+const BUSY_INDEXED_MIN_PIXELS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaletteKind {
+    /// At most 64 unique colors, small sprite (< 65,536 px), or predominantly flat (>= 55% flat).
+    FewOrFlat,
+    /// 65..=256 unique colors on a large, busy/dithered image (typically already-quantized PNG-8).
+    BusyIndexed,
+    /// More than 256 unique RGBA colors.
+    TrueColor,
+}
+
+pub(super) fn classify_png_palette(image: &Bitmap) -> PaletteKind {
+    let mut colors = std::collections::HashSet::with_capacity(257);
+    let mut last = None;
+    for &pixel in &image.pixels {
+        if last == Some(pixel) {
+            continue;
+        }
+        last = Some(pixel);
+        colors.insert(pixel);
+        if colors.len() > 256 {
+            return PaletteKind::TrueColor;
+        }
+    }
+    if colors.len() <= 64 || image.pixels.len() < BUSY_INDEXED_MIN_PIXELS {
+        return PaletteKind::FewOrFlat;
+    }
+    let d = Detail::measure(image.width, image.pixels.len(), |i| {
+        let p = image.pixels[i];
+        [p.r, p.g, p.b, p.a]
+    });
+    if d.flat * 100 >= d.samples * 55 {
+        PaletteKind::FewOrFlat
+    } else {
+        PaletteKind::BusyIndexed
+    }
+}
+
 #[cfg(test)]
 pub(super) fn png(s: &mut Settings, image: &Bitmap) -> &'static str {
     png_with_alpha(s, image, true)

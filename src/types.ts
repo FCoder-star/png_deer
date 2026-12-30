@@ -203,3 +203,45 @@ export const statusNames: Record<Task["status"], string> = {
   failed: "处理失败",
   skipped: "已跳过",
 };
+
+const LOSSLESS_STRATEGIES = new Set([
+  "少色无损",
+  "透明无损",
+  "渐变无损",
+  "PNG 无损",
+  "保留原图",
+  "WebP 无损",
+]);
+
+export function originalHint(
+  task: Task,
+): { short: string; detail: string } | null {
+  if (task.status !== "completed" || task.outcome !== "original") {
+    return null;
+  }
+  if (task.strategy === "已达上限要求") {
+    return {
+      short: "已满足体积上限",
+      detail: "原图体积已不超过设定的目标上限，直接保留原图。",
+    };
+  }
+  if (task.strategy === "小图保留") {
+    return {
+      short: "尺寸过小跳过",
+      detail: "图片边长小于 8 px，直接保留原图。",
+    };
+  }
+  if (task.strategy && LOSSLESS_STRATEGIES.has(task.strategy)) {
+    return {
+      short: "无损已最优",
+      detail:
+        "当前按无损策略保护且原图已是最小体积；如需继续压小，可切换「体积优先」或设置目标上限后右键重新排队。",
+    };
+  }
+  return {
+    short: "原图已很紧凑",
+    detail:
+      "当前质量目标下未找到更小体积，已保留原图；如需继续压小，可切换「体积优先」、设目标上限或降低自定义目标后重试。",
+  };
+}
+

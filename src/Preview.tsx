@@ -2,7 +2,7 @@ import InspectPixels from "./InspectPixels";
 import { useEffect, useRef, useState } from "react";
 import { previewData } from "./previewData";
 import Icon from "./Icon";
-import { bytes, formatNames, outcomeNames } from "./types";
+import { bytes, formatNames, originalHint, outcomeNames } from "./types";
 import type { PreviewPayload, Task } from "./types";
 export default function Preview({
   task,
@@ -310,15 +310,22 @@ export default function Preview({
       </div>
       <div className="preview-footer">
         <span>
-          {task.bitDepth === 16 &&
-          task.outputBitDepth != null &&
-          task.outputBitDepth !== 16
-            ? "已转为 8 位 · "
-            : ""}
-          {task.outcome
-            ? outcomeNames[task.outcome] || task.outcome
-            : "原始文件"}{" "}
-          · 放大后可滚动查看细节
+          {(() => {
+            const hint = originalHint(task);
+            return (
+              <>
+                {task.bitDepth === 16 &&
+                task.outputBitDepth != null &&
+                task.outputBitDepth !== 16
+                  ? "已转为 8 位 · "
+                  : ""}
+                {task.outcome
+                  ? outcomeNames[task.outcome] || task.outcome
+                  : "原始文件"}
+                {hint ? ` · ${hint.detail}` : " · 放大后可滚动查看细节"}
+              </>
+            );
+          })()}
         </span>
         <button className="button" onClick={onClose}>
           完成
